@@ -166,3 +166,24 @@ To prevent initial thermal pre-stress and residual grid-edge overlap artifacts f
   - `1007`: Hybrid 0D + 1D + 2D + 3D (`phi_0d = 0.05, phi_1d = 0.08, phi_2d = 0.10, phi_3d = 0.12`)
 - LAMMPS thermal velocity initialization uses a deterministic seed (`lammps_vel_seed = 4928459`, configurable per sample in `rve_to_lammps.py`).
 - All software versions, constants, and generated file hashes/metrics are captured in `provenance_manifest.json` upon running [`verify_pilot.py`](./verify_pilot.py).
+
+---
+
+## 7. Phase 2 & 3 Generative Pipeline Assumptions (`phase2_3_generative/`)
+
+1. **Shared Leakage-Free Split (`split_indices.json`)**:
+   - All $N = 2{,}000$ rows of `dataset_master.csv` are partitioned **once** into 80% train (`1,600`), 10% validation (`200`), and 10% held-out test (`200`) stratified by `regime` (`seed = 42`) and persisted at `/content/drive/MyDrive/0D_3D_Composites/phase2_3_models/split_indices.json`.
+   - Phase 2 (VQ-VAE), Phase 3A (Forward Diffusion), and Phase 3B (Inverse Diffusion) consume this exact split so the 200 test RVEs remain strictly unseen across all stages.
+2. **Phase 2 — Discrete VQ-VAE Microstructure Tokenizer (`train_vqvae.py`)**:
+   - Uses the exact `HierarchicalDesign` attention VQ-VAE architecture (`hidden_dim = 16`, `num_codebook_vectors = 128`, `embedding_dim = 256`, `use_cosine_sim = True`, `orthogonal_reg_weight = 2.0`), compressing $512 \times 512 \times 3$ RGB RVEs into $(16, 8, 8)$ discrete latent maps (`28,904,291` parameters).
+   - Trained with AMP `bf16` on L4/A100 GPUs (`batch_size = 12` or `16`, `AdamW`, cosine LR `2e-4 -> 1e-5`, horizontal/vertical flip augmentation on train only).
+   - Reconstructed `[0, 1]` RGB images are mapped back into mutually exclusive 4-channel `(512, 512, 4)` `uint8` RVEs via nearest Euclidean RGB prototype (`{Void, Red=0D, Green=1D, Blue=2D, Yellow=3D}`) to quantify per-phase volume-fraction conservation error $\Delta\phi_{0\text{D}..3\text{D}}$ and maintain exact closed-loop compatibility with `rve_to_lammps.py`.
+3. **Train-Only Target Scaling & Frozen Latent Caching (`dataset_utils.py`)**:
+   - After Phase 2 completes, all 2,000 RVEs are encoded once with the frozen `vqvae_best.pt` into cached quantized latents `vqvae_latents.pt` of shape `(2000, 16, 8, 8)` (flattened to `(2000, 16, 64)` for 1D U-Net diffusion).
+   - **Stress scaling (`StressScaler`, `mode = "signed_log1p"`, `log_scale = 100.0 MPa`)**: Because compressive peak stresses span two orders of magnitude across pure 0D ($\sim 10^3\text{ MPa}$) to quaternary 0D–3D ($\sim 10^5\text{ MPa}$), stresses are transformed via $u = \operatorname{sign}(\sigma)\,\ln(1 + |\sigma|/100)$ and min–max mapped to `[-1, 1]` using `u_min`, `u_max` fitted **strictly on the train split** — preserving high numerical resolution in the elastic regime $\varepsilon \in [0.00, 0.10]$ and matching `ElucidatedImagen`'s `[-1, 1]` dynamic thresholding.
+   - **Latent scaling (`LatentScaler`)**: Quantized VQ-VAE latents are scaled by `z_scale = max(quantile(|z_train|, 0.999), 1.0)` (fitted strictly on train) into `[-1, 1]` before diffusion and unscaled prior to `vqvae.decode_snapped(z)`.
+4. **Phase 3A & 3B Diffusion Training (`train_forward_diffusion.py`, `train_inverse_diffusion.py`)**:
+   - Both models use the exact `HierarchicalDesign` 1D U-Net + Karras EDM (`ElucidatedImagen`, `timesteps = 96`, `dim = 128`) wrappers with `VAE = None` (operating on cached discrete latents) and a deepcopy-free `ModelEMA` (`beta = 0.995`) that caches parameter references prior to `ElucidatedImagen.get_unet()`'s `ModuleList` $\to$ `list` swap so all U-Net weights receive gradient clipping and EMA updates cleanly under PyTorch 2.x.
+   - Phase 3A evaluates ensemble-averaged (`n_ensemble = 3`) held-out test predictions for full-curve $R^2$, Young's modulus $E_c$ parity $R^2$, and toughness $U_T$ parity $R^2$.
+   - Phase 3B generates multi-candidate (`n_candidates = 4`) de novo 0D–3D RVEs via classifier-free guidance (`cond_scale = 1.5`) for unseen test curves and high-toughness/high-stiffness Pareto targets, exporting PNGs, 4-channel `.npy` arrays, and ready-to-run `data.rve`/`in.compress` inputs under `inverse_candidates/` for closed-loop LAMMPS verification.
+

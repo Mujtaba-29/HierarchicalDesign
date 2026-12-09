@@ -1,0 +1,13 @@
+# Phase 1 generated datasets and heavy artifacts
+phase1_mixed_dim/data/
+*.h5
+*.pt
+*.lammpstrj
+
+# Python and Jupyter artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+.ipynb_checkpoints/
+*.egg-info/
+.DS_Store

@@ -1,0 +1,407 @@
+{
+  "schema_version": "1.0.0",
+  "created_utc": "2026-12-09T08:32:14.078749+00:00",
+  "git_commit": "e51401d7b01ea633df2dbb74a90bfa9df4343270",
+  "environment": {
+    "platform": "Linux-6.18.65-x86_64-with-glibc2.39",
+    "python_version": "3.12.16",
+    "packages": {
+      "numpy": "2.5.5",
+      "scipy": "1.18.1",
+      "pandas": "3.1.2",
+      "matplotlib": "3.11.2",
+      "pillow": "13.0.0"
+    },
+    "lammps_executable": null
+  },
+  "parameters": {
+    "grid_size_px": 512,
+    "pixel_size_nm": 0.5,
+    "rve_physical_size_nm": 256.0,
+    "channel_names": [
+      "0D_dots",
+      "1D_tubes",
+      "2D_sheets",
+      "3D_flakes"
+    ],
+    "rgb_color_map": {
+      "0": [
+        255,
+        0,
+        0
+      ],
+      "1": [
+        0,
+        255,
+        0
+      ],
+      "2": [
+        0,
+        0,
+        255
+      ],
+      "3": [
+        255,
+        255,
+        0
+      ]
+    },
+    "p_restack_baseline": 0.55,
+    "p_anti_restack": 0.65,
+    "spacer_band_radius_px": 10,
+    "lammps_units": "metal",
+    "lammps_atom_style": "bond",
+    "lammps_num_strain_points": 32,
+    "lammps_max_compressive_strain": 0.6,
+    "lammps_temperature_K": 300.0,
+    "lammps_timestep_ps": 0.005,
+    "lammps_vel_seed": 4928459,
+    "lammps_lj_cutoff_A": 12.5,
+    "lammps_bond_k_orth_eV_A2": {
+      "1": 3.5,
+      "2": 6.0,
+      "3": 5.0,
+      "4": 4.0
+    },
+    "lammps_atom_masses_g_mol": {
+      "1": {
+        "mass": 240.0,
+        "phase": "0D_dots"
+      },
+      "2": {
+        "mass": 120.0,
+        "phase": "1D_tubes"
+      },
+      "3": {
+        "mass": 160.0,
+        "phase": "2D_sheets"
+      },
+      "4": {
+        "mass": 320.0,
+        "phase": "3D_flakes"
+      }
+    },
+    "lammps_lj_pair_params": {
+      "1-1": {
+        "epsilon_eV": 0.04,
+        "sigma_A": 4.454494
+      },
+      "1-2": {
+        "epsilon_eV": 0.055,
+        "sigma_A": 4.454494
+      },
+      "1-3": {
+        "epsilon_eV": 0.085,
+        "sigma_A": 4.6
+      },
+      "1-4": {
+        "epsilon_eV": 0.05,
+        "sigma_A": 4.454494
+      },
+      "2-2": {
+        "epsilon_eV": 0.065,
+        "sigma_A": 4.454494
+      },
+      "2-3": {
+        "epsilon_eV": 0.095,
+        "sigma_A": 4.6
+      },
+      "2-4": {
+        "epsilon_eV": 0.06,
+        "sigma_A": 4.454494
+      },
+      "3-3": {
+        "epsilon_eV": 0.11,
+        "sigma_A": 4.454494
+      },
+      "3-4": {
+        "epsilon_eV": 0.075,
+        "sigma_A": 4.5
+      },
+      "4-4": {
+        "epsilon_eV": 0.055,
+        "sigma_A": 4.454494
+      }
+    }
+  },
+  "pilot_samples": [
+    {
+      "sample_id": 0,
+      "label": "pure_0d",
+      "microstructure": "images/rve_0000_pure_0d.png",
+      "rve_array": "arrays/rve_0000_pure_0d.npy",
+      "phi_0d": 0.200291,
+      "phi_1d": 0.0,
+      "phi_2d": 0.0,
+      "phi_3d": 0.0,
+      "phi_total": 0.200291,
+      "target_phi_0d": 0.2,
+      "target_phi_1d": 0.0,
+      "target_phi_2d": 0.0,
+      "target_phi_3d": 0.0,
+      "p_anti_restack": 0.65,
+      "seed": 1000,
+      "stresses": "",
+      "object_counts": {
+        "0D_dots": 673,
+        "1D_tubes": 0,
+        "2D_sheets": 0,
+        "3D_flakes": 0
+      },
+      "p_restack_eff": 0.1925
+    },
+    {
+      "sample_id": 1,
+      "label": "pure_1d",
+      "microstructure": "images/rve_0001_pure_1d.png",
+      "rve_array": "arrays/rve_0001_pure_1d.npy",
+      "phi_0d": 0.0,
+      "phi_1d": 0.162216,
+      "phi_2d": 0.0,
+      "phi_3d": 0.0,
+      "phi_total": 0.162216,
+      "target_phi_0d": 0.0,
+      "target_phi_1d": 0.22,
+      "target_phi_2d": 0.0,
+      "target_phi_3d": 0.0,
+      "p_anti_restack": 0.65,
+      "seed": 1001,
+      "stresses": "",
+      "object_counts": {
+        "0D_dots": 0,
+        "1D_tubes": 145,
+        "2D_sheets": 0,
+        "3D_flakes": 0
+      },
+      "p_restack_eff": 0.1925
+    },
+    {
+      "sample_id": 2,
+      "label": "pure_2d",
+      "microstructure": "images/rve_0002_pure_2d.png",
+      "rve_array": "arrays/rve_0002_pure_2d.npy",
+      "phi_0d": 0.0,
+      "phi_1d": 0.0,
+      "phi_2d": 0.252289,
+      "phi_3d": 0.0,
+      "phi_total": 0.252289,
+      "target_phi_0d": 0.0,
+      "target_phi_1d": 0.0,
+      "target_phi_2d": 0.25,
+      "target_phi_3d": 0.0,
+      "p_anti_restack": 0.65,
+      "seed": 1002,
+      "stresses": "",
+      "object_counts": {
+        "0D_dots": 0,
+        "1D_tubes": 0,
+        "2D_sheets": 69,
+        "3D_flakes": 0
+      },
+      "p_restack_eff": 0.55
+    },
+    {
+      "sample_id": 3,
+      "label": "pure_3d",
+      "microstructure": "images/rve_0003_pure_3d.png",
+      "rve_array": "arrays/rve_0003_pure_3d.npy",
+      "phi_0d": 0.0,
+      "phi_1d": 0.0,
+      "phi_2d": 0.0,
+      "phi_3d": 0.300186,
+      "phi_total": 0.300186,
+      "target_phi_0d": 0.0,
+      "target_phi_1d": 0.0,
+      "target_phi_2d": 0.0,
+      "target_phi_3d": 0.3,
+      "p_anti_restack": 0.65,
+      "seed": 1003,
+      "stresses": "",
+      "object_counts": {
+        "0D_dots": 0,
+        "1D_tubes": 0,
+        "2D_sheets": 0,
+        "3D_flakes": 67
+      },
+      "p_restack_eff": 0.55
+    },
+    {
+      "sample_id": 4,
+      "label": "hybrid_0d_2d",
+      "microstructure": "images/rve_0004_hybrid_0d_2d.png",
+      "rve_array": "arrays/rve_0004_hybrid_0d_2d.npy",
+      "phi_0d": 0.080196,
+      "phi_1d": 0.0,
+      "phi_2d": 0.202404,
+      "phi_3d": 0.0,
+      "phi_total": 0.2826,
+      "target_phi_0d": 0.08,
+      "target_phi_1d": 0.0,
+      "target_phi_2d": 0.2,
+      "target_phi_3d": 0.0,
+      "p_anti_restack": 0.65,
+      "seed": 1004,
+      "stresses": "",
+      "object_counts": {
+        "0D_dots": 295,
+        "1D_tubes": 0,
+        "2D_sheets": 55,
+        "3D_flakes": 0
+      },
+      "p_restack_eff": 0.1925
+    },
+    {
+      "sample_id": 5,
+      "label": "hybrid_1d_2d",
+      "microstructure": "images/rve_0005_hybrid_1d_2d.png",
+      "rve_array": "arrays/rve_0005_hybrid_1d_2d.npy",
+      "phi_0d": 0.0,
+      "phi_1d": 0.07996,
+      "phi_2d": 0.181297,
+      "phi_3d": 0.0,
+      "phi_total": 0.261257,
+      "target_phi_0d": 0.0,
+      "target_phi_1d": 0.12,
+      "target_phi_2d": 0.18,
+      "target_phi_3d": 0.0,
+      "p_anti_restack": 0.65,
+      "seed": 1005,
+      "stresses": "",
+      "object_counts": {
+        "0D_dots": 0,
+        "1D_tubes": 74,
+        "2D_sheets": 51,
+        "3D_flakes": 0
+      },
+      "p_restack_eff": 0.1925
+    },
+    {
+      "sample_id": 6,
+      "label": "hybrid_0d_1d_2d",
+      "microstructure": "images/rve_0006_hybrid_0d_1d_2d.png",
+      "rve_array": "arrays/rve_0006_hybrid_0d_1d_2d.npy",
+      "phi_0d": 0.060104,
+      "phi_1d": 0.100563,
+      "phi_2d": 0.141373,
+      "phi_3d": 0.0,
+      "phi_total": 0.30204,
+      "target_phi_0d": 0.06,
+      "target_phi_1d": 0.1,
+      "target_phi_2d": 0.14,
+      "target_phi_3d": 0.0,
+      "p_anti_restack": 0.65,
+      "seed": 1006,
+      "stresses": "",
+      "object_counts": {
+        "0D_dots": 248,
+        "1D_tubes": 91,
+        "2D_sheets": 39,
+        "3D_flakes": 0
+      },
+      "p_restack_eff": 0.1925
+    },
+    {
+      "sample_id": 7,
+      "label": "hybrid_0d_1d_2d_3d",
+      "microstructure": "images/rve_0007_hybrid_0d_1d_2d_3d.png",
+      "rve_array": "arrays/rve_0007_hybrid_0d_1d_2d_3d.npy",
+      "phi_0d": 0.050007,
+      "phi_1d": 0.079021,
+      "phi_2d": 0.103321,
+      "phi_3d": 0.12394,
+      "phi_total": 0.356289,
+      "target_phi_0d": 0.05,
+      "target_phi_1d": 0.08,
+      "target_phi_2d": 0.1,
+      "target_phi_3d": 0.12,
+      "p_anti_restack": 0.65,
+      "seed": 1007,
+      "stresses": "",
+      "object_counts": {
+        "0D_dots": 197,
+        "1D_tubes": 72,
+        "2D_sheets": 26,
+        "3D_flakes": 21
+      },
+      "p_restack_eff": 0.1925
+    }
+  ],
+  "lammps_sample_0": {
+    "status": "inputs_generated",
+    "data_file": "/home/antigravity/Mujtaba-29/HierarchicalDesign/phase1_mixed_dim/data/pilot/lammps_sample_0/data.rve",
+    "input_script": "/home/antigravity/Mujtaba-29/HierarchicalDesign/phase1_mixed_dim/data/pilot/lammps_sample_0/in.compress",
+    "n_atoms": 52505,
+    "n_bonds": 177344,
+    "n_molecules": 673,
+    "atom_counts_by_type": {
+      "1": 52505,
+      "2": 0,
+      "3": 0,
+      "4": 0
+    },
+    "stride": 1,
+    "a0_angstrom": 5.0,
+    "box_angstrom": {
+      "xlo": 0.0,
+      "xhi": 2560.0,
+      "ylo": 0.0,
+      "yhi": 2560.0,
+      "zlo": -2.5,
+      "zhi": 2.5
+    },
+    "vel_seed": 4928459,
+    "strain_points": [
+      0.0,
+      0.019355,
+      0.03871,
+      0.058065,
+      0.077419,
+      0.096774,
+      0.116129,
+      0.135484,
+      0.154839,
+      0.174194,
+      0.193548,
+      0.212903,
+      0.232258,
+      0.251613,
+      0.270968,
+      0.290323,
+      0.309677,
+      0.329032,
+      0.348387,
+      0.367742,
+      0.387097,
+      0.406452,
+      0.425806,
+      0.445161,
+      0.464516,
+      0.483871,
+      0.503226,
+      0.522581,
+      0.541935,
+      0.56129,
+      0.580645,
+      0.6
+    ],
+    "stress_points_mpa": null,
+    "stresses_csv_string": null,
+    "data_rve_sha256": "ad9e00f0418c629e27c41ea2691b991235ff3a3fbdbec13a4799be03ee5ea6dd",
+    "in_compress_sha256": "86884a88fcde7643f4fb8009d88eb55ea6e369b8445f80b260a9ac6ac6a89d71"
+  },
+  "artifacts": {
+    "contact_sheet": "phase1_mixed_dim/pilot_grid.png",
+    "contact_sheet_sha256": "0205b5ee8e9f7e0c830fceeae2d5db2cb78c47ed9d9bcfefd819e74051c75e45",
+    "metadata_csv": "phase1_mixed_dim/data/pilot/metadata.csv",
+    "metadata_csv_sha256": "1fb60caedcb29fe08848bf685c1b8a845b9c4a31eeae404dfdbb22367b6c142d"
+  },
+  "verification_checks": {
+    "rve_shape_dtype_ok": true,
+    "channel_mutual_exclusivity_ok": true,
+    "rgb_roundtrip_bijection_ok": true,
+    "notebook_pil_rgb_load_ok": true,
+    "csv_contract_ok": true,
+    "lammps_sample0_files_ok": true
+  },
+  "all_checks_passed": true
+}

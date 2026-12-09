@@ -239,15 +239,17 @@ def train_forward_diffusion(
         cache_path=cache_path,
         vqvae_ckpt_path=vqvae_ckpt,
         device=device,
-        batch_size=16,
+        batch_size=8,
+        use_amp=use_amp,
     )
     del vqvae
     if device.type == "cuda":
         torch.cuda.empty_cache()
 
-    z_all = latent_cache["z_quant"]  # (N, 16, 8, 8)
+    z_all = latent_cache["z_quant"]  # (N, C, H, W), e.g. (2000, 64, 16, 16)
     n_total, z_ch, z_h, z_w = z_all.shape
-    z_flat_all = z_all.reshape(n_total, z_ch, z_h * z_w)  # (N, 16, 64)
+    z_seq_len = z_h * z_w
+    z_flat_all = z_all.reshape(n_total, z_ch, z_seq_len)  # (N, C, H*W), e.g. (2000, 64, 256)
     stresses_all = du.parse_stress_column(df["stresses"])  # (N, 32)
 
     # Fit scalers STRICTLY on train split (zero leakage!)
@@ -270,7 +272,7 @@ def train_forward_diffusion(
         dim=unet_dim,
         pred_dim=1,
         max_length=du.NUM_STRAIN_POINTS,
-        latent_seq_len=z_h * z_w,
+        latent_seq_len=z_seq_len,
         latent_channels=z_ch,
     )
     du.count_parameters(model)
@@ -281,7 +283,7 @@ def train_forward_diffusion(
         dim=unet_dim,
         pred_dim=1,
         max_length=du.NUM_STRAIN_POINTS,
-        latent_seq_len=z_h * z_w,
+        latent_seq_len=z_seq_len,
         latent_channels=z_ch,
     )
     ema = du.ModelEMA(model, ema_shadow, beta=0.995, update_after_step=50)
@@ -301,19 +303,27 @@ def train_forward_diffusion(
 
     if resume and last_ckpt_path.exists():
         ckpt = torch.load(last_ckpt_path, map_location=device, weights_only=False)
-        model.load_state_dict(ckpt["model_state_dict"])
-        ema.load_state_dict(ckpt["ema_state_dict"])
-        optimizer.load_state_dict(ckpt["optimizer_state_dict"])
-        if "scheduler_state_dict" in ckpt:
-            scheduler.load_state_dict(ckpt["scheduler_state_dict"])
-        start_epoch = int(ckpt.get("epoch", 0)) + 1
-        best_val_loss = float(ckpt.get("best_val_loss", float("inf")))
-        if history_csv_path.exists():
-            history_rows = pd.read_csv(history_csv_path).to_dict(orient="records")
-        print(f"[RESUME] Resuming Forward Diffusion from epoch {start_epoch}/{epochs} (best_val_loss={best_val_loss:.6f})")
+        ok, reason = du.is_state_dict_compatible(ckpt.get("model_state_dict", {}), model.state_dict())
+        if ok:
+            model.load_state_dict(ckpt["model_state_dict"])
+            ema.load_state_dict(ckpt["ema_state_dict"])
+            optimizer.load_state_dict(ckpt["optimizer_state_dict"])
+            if "scheduler_state_dict" in ckpt:
+                scheduler.load_state_dict(ckpt["scheduler_state_dict"])
+            start_epoch = int(ckpt.get("epoch", 0)) + 1
+            best_val_loss = float(ckpt.get("best_val_loss", float("inf")))
+            if history_csv_path.exists():
+                history_rows = pd.read_csv(history_csv_path).to_dict(orient="records")
+            print(f"[RESUME] Resuming Forward Diffusion from epoch {start_epoch}/{epochs} (best_val_loss={best_val_loss:.6f})")
+        else:
+            print(f"[STALE CHECKPOINT GUARD] Ignoring incompatible {last_ckpt_path.name} ({reason}); starting fresh.")
+            for stale_p in (last_ckpt_path, best_ckpt_path, history_csv_path):
+                if stale_p.exists():
+                    stale_p.unlink()
 
     print(
         f"[Phase 3A Forward Diffusion] device={device}, amp={amp_enabled} ({amp_dtype}), "
+        f"latent=({z_ch}, {z_h}, {z_w}) -> seq=({z_ch}, {z_seq_len}), "
         f"train={len(train_idx)}, val={len(val_idx)}, test={len(test_idx)}, "
         f"z_scale={latent_scaler.scale:.4f}, stress_mode={stress_norm_mode}"
     )
@@ -325,7 +335,7 @@ def train_forward_diffusion(
         n_batches = 0
 
         for z_batch, s_batch, _ in train_loader:
-            z_batch = z_batch.to(device, non_blocking=True)          # (B, 16, 64)
+            z_batch = z_batch.to(device, non_blocking=True)                # (B, C, H*W)
             s_target = s_batch.unsqueeze(1).to(device, non_blocking=True)  # (B, 1, 32)
 
             optimizer.zero_grad(set_to_none=True)
@@ -384,6 +394,7 @@ def train_forward_diffusion(
                     "epoch": epoch,
                     "best_val_loss": best_val_loss,
                     "model_config": model_cfg,
+                    "latent_shape": [int(z_ch), int(z_h), int(z_w)],
                     "stress_scaler": stress_scaler.to_dict(),
                     "latent_scaler": latent_scaler.to_dict(),
                     "vqvae_ckpt": str(vqvae_ckpt),
@@ -400,6 +411,7 @@ def train_forward_diffusion(
                     "epoch": epoch,
                     "best_val_loss": best_val_loss,
                     "model_config": model_cfg,
+                    "latent_shape": [int(z_ch), int(z_h), int(z_w)],
                     "stress_scaler": stress_scaler.to_dict(),
                     "latent_scaler": latent_scaler.to_dict(),
                     "model_state_dict": model.state_dict(),

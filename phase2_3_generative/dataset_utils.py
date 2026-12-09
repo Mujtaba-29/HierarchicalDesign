@@ -66,26 +66,29 @@ RGB_PROTOTYPES_01 = np.array(
     dtype=np.float32,
 )
 
-# Exact VQ-VAE architecture constants matching VQ_VAE_Microstructure.ipynb
+# High-capacity 16x16 VQ-VAE configuration (512x512x3 -> 64x16x16, 256 codes)
+# 5 downsamples (len(chann_enc)-2 = 5) and 5 upsamples (len(chann_dec)-1 = 5)
+# preserve thin 1D CNTs (3-5 px) and 2D graphene sheets (4-7 px) without codebook collapse.
 VQVAE_DEFAULT_CONFIG: Dict[str, Any] = {
     "im_res": 512,
     "input_dim": 3,
     "output_dim": 3,
-    "hidden_dim": 16,
-    "num_codebook_vectors": 128,
-    "embedding_dim": 256,
-    "chann_enc": [64, 64, 64, 128, 128, 128, 256, 256],
-    "chann_dec": [256, 256, 256, 128, 64, 64, 64],
+    "hidden_dim": 64,
+    "num_codebook_vectors": 256,
+    "embedding_dim": 64,
+    "chann_enc": [64, 64, 64, 128, 128, 256, 256],
+    "chann_dec": [256, 256, 128, 128, 64, 64],
     "start_resolution_encoder": 512,
     "start_resolution_decoder": 16,
     "attn_resolutions": [16],
     "num_res_blocks_encoder": 2,
-    "num_res_blocks_decoder": 3,
+    "num_res_blocks_decoder": 2,
     "decay": 0.9,
-    "commitment_weight": 1.0,
+    "commitment_weight": 0.25,
     "kmeans_init": True,
     "use_cosine_sim": True,
-    "orthogonal_reg_weight": 2.0,
+    "orthogonal_reg_weight": 0.0,
+    "threshold_ema_dead_code": 2,
 }
 
 _TRAPEZOID = getattr(np, "trapezoid", getattr(np, "trapz", None))
@@ -610,7 +613,7 @@ class MicrostructureImageDataset(Dataset):
 
 
 class LatentStressDataset(Dataset):
-    """Paired (VQ-VAE latent sequence (16, 64), normalized stress curve (32,)) dataset."""
+    """Paired (VQ-VAE latent sequence (C, H*W), normalized stress curve (32,)) dataset."""
 
     def __init__(
         self,
@@ -630,11 +633,83 @@ class LatentStressDataset(Dataset):
         return self.latents_norm[idx], self.stresses_norm[idx], self.sample_ids[idx]
 
 
+def is_state_dict_compatible(
+    ckpt_state_dict: Dict[str, torch.Tensor],
+    model_state_dict: Dict[str, torch.Tensor],
+) -> Tuple[bool, str]:
+    """Check whether a checkpoint state_dict has identical keys and tensor shapes."""
+    ckpt_keys = set(ckpt_state_dict.keys())
+    model_keys = set(model_state_dict.keys())
+    if ckpt_keys != model_keys:
+        missing = len(model_keys - ckpt_keys)
+        extra = len(ckpt_keys - model_keys)
+        return False, f"key mismatch (missing={missing}, unexpected={extra})"
+    for k in model_keys:
+        if tuple(ckpt_state_dict[k].shape) != tuple(model_state_dict[k].shape):
+            return (
+                False,
+                f"shape mismatch on '{k}': ckpt={tuple(ckpt_state_dict[k].shape)} vs model={tuple(model_state_dict[k].shape)}",
+            )
+    return True, "ok"
+
+
+def clear_stale_vqvae_artifacts(
+    models_dir: Path,
+    expected_model: nn.Module,
+) -> List[str]:
+    """Detect and clear stale VQ-VAE / latent cache / diffusion checkpoints if shapes mismatch.
+
+    Returns a list of removed file names so Colab runs never crash when upgrading
+    from an earlier hidden_dim=16 / 8x8 checkpoint to hidden_dim=64 / 16x16.
+    """
+    models_dir = Path(models_dir)
+    model_sd = expected_model.state_dict()
+    stale_detected = False
+    reason = ""
+
+    for name in ("vqvae_last.pt", "vqvae_best.pt"):
+        p = models_dir / name
+        if not p.exists():
+            continue
+        try:
+            ckpt = torch.load(p, map_location="cpu", weights_only=False)
+            sd = ckpt["model_state_dict"] if isinstance(ckpt, dict) and "model_state_dict" in ckpt else ckpt
+            ok, msg = is_state_dict_compatible(sd, model_sd)
+            if not ok:
+                stale_detected = True
+                reason = f"{name}: {msg}"
+                break
+        except Exception as exc:
+            stale_detected = True
+            reason = f"{name}: unreadable ({exc})"
+            break
+
+    removed: List[str] = []
+    if stale_detected:
+        print(f"[STALE CHECKPOINT GUARD] Incompatible VQ-VAE artifacts detected ({reason}). Clearing stale files...")
+        for fname in (
+            "vqvae_best.pt",
+            "vqvae_last.pt",
+            "vqvae_history.csv",
+            "vqvae_latents.pt",
+            "forward_diffusion_best.pt",
+            "forward_diffusion_last.pt",
+            "inverse_diffusion_best.pt",
+            "inverse_diffusion_last.pt",
+        ):
+            fp = models_dir / fname
+            if fp.exists():
+                fp.unlink()
+                removed.append(fname)
+        print(f"[STALE CHECKPOINT GUARD] Removed: {removed}")
+    return removed
+
+
 def build_vqvae(
     device: torch.device,
     config: Optional[Dict[str, Any]] = None,
 ) -> Tuple[VQVAEModel, Dict[str, Any]]:
-    """Build the exact VQ-VAE model from VQ_VAE_Microstructure.ipynb."""
+    """Build the high-capacity attention VQ-VAE model (default: 512x512x3 -> 64x16x16)."""
     cfg = dict(VQVAE_DEFAULT_CONFIG)
     if config:
         cfg.update(config)
@@ -649,6 +724,7 @@ def build_vqvae(
         accept_image_fmap=True,
         use_cosine_sim=cfg["use_cosine_sim"],
         orthogonal_reg_weight=cfg["orthogonal_reg_weight"],
+        threshold_ema_dead_code=cfg.get("threshold_ema_dead_code", 2),
     )
     encoder = Encoder_Attn(
         image_channels=cfg["input_dim"],
@@ -696,12 +772,12 @@ def build_forward_diffusion(
     dim: int = 128,
     pred_dim: int = 1,
     max_length: int = 32,
-    latent_seq_len: int = 64,
-    latent_channels: int = 16,
+    latent_seq_len: int = 256,
+    latent_channels: int = 64,
 ) -> Tuple[HierarchicalDesignDiffusion_PredictStressStrain, Dict[str, Any]]:
-    """Build Phase 3A forward diffusion model (microstructure latent -> 32-pt stress curve)."""
-    embed_dim_position = latent_channels
-    cond_dim = embed_dim_position + latent_channels  # 32
+    """Build Phase 3A forward diffusion model (dynamic (C, H*W) latent -> 32-pt stress curve)."""
+    embed_dim_position = int(latent_channels)
+    cond_dim = int(embed_dim_position + latent_channels)  # 128 when C=64
     cfg = {
         "timesteps": int(timesteps),
         "dim": int(dim),
@@ -713,7 +789,7 @@ def build_forward_diffusion(
         "embed_dim_position": int(embed_dim_position),
         "pos_emb": False,
         "pos_emb_fourier": True,
-        "pos_emb_fourier_add": False,  # Concatenates Fourier PE -> effective text_embed_dim = 32
+        "pos_emb_fourier_add": False,  # Concatenates Fourier PE -> effective text_embed_dim = 2*C
         "loss_type": 0,
         "add_z_loss": False,
     }
@@ -736,6 +812,16 @@ def build_forward_diffusion(
         loss_z_factor=1.0,
         VAE=None,
     ).to(device)
+
+    # Upstream HierarchicalDesignDiffusion_PredictStressStrain sets OneD_Unet.max_text_len = max_length (32),
+    # which would silently truncate conditioning tokens beyond 32. Restore full latent_seq_len (e.g. 256)
+    # so the PerceiverResampler attends over the entire HxW microstructure token grid.
+    unet = model.imagen.unets[0]
+    if unet.max_text_len != cfg["max_text_len"]:
+        unet.max_text_len = cfg["max_text_len"]
+        unet.null_text_embed = nn.Parameter(
+            torch.randn(1, cfg["max_text_len"], cfg["cond_dim"], device=device)
+        )
     return model, cfg
 
 
@@ -743,14 +829,14 @@ def build_inverse_diffusion(
     device: torch.device,
     timesteps: int = 96,
     dim: int = 128,
-    pred_dim: int = 16,
-    max_length: int = 64,
+    pred_dim: int = 64,
+    max_length: int = 256,
     stress_seq_len: int = 32,
     cond_base_dim: int = 16,
 ) -> Tuple[HierarchicalDesignDiffusion, Dict[str, Any]]:
-    """Build Phase 3B inverse diffusion model (32-pt stress curve -> VQ-VAE latent map)."""
-    embed_dim_position = cond_base_dim
-    cond_dim = embed_dim_position + cond_base_dim  # 32
+    """Build Phase 3B inverse diffusion model (32-pt stress curve -> dynamic (C, H*W) latent)."""
+    embed_dim_position = int(cond_base_dim)
+    cond_dim = int(embed_dim_position + cond_base_dim)  # 32
     cfg = {
         "timesteps": int(timesteps),
         "dim": int(dim),
@@ -762,7 +848,7 @@ def build_inverse_diffusion(
         "embed_dim_position": int(embed_dim_position),
         "pos_emb": False,
         "pos_emb_fourier": True,
-        "pos_emb_fourier_add": True,  # Adds Fourier PE -> text_embed_dim = 16
+        "pos_emb_fourier_add": True,  # Adds Fourier PE -> text_embed_dim = cond_base_dim
         "loss_type": 0,
         "add_z_loss": False,
     }
@@ -785,6 +871,14 @@ def build_inverse_diffusion(
         loss_z_factor=1.0,
         VAE=None,
     ).to(device)
+
+    # Align OneD_Unet.max_text_len with stress_seq_len (32) rather than padding to max_length (256)
+    unet = model.imagen.unets[0]
+    if unet.max_text_len != cfg["max_text_len"]:
+        unet.max_text_len = cfg["max_text_len"]
+        unet.null_text_embed = nn.Parameter(
+            torch.randn(1, cfg["max_text_len"], cfg["cond_dim"], device=device)
+        )
     return model, cfg
 
 
@@ -796,25 +890,38 @@ def encode_and_cache_latents(
     cache_path: Path,
     vqvae_ckpt_path: Path,
     device: torch.device,
-    batch_size: int = 16,
+    batch_size: int = 8,
     num_workers: int = 2,
     force_recompute: bool = False,
+    use_amp: bool = True,
 ) -> Dict[str, Any]:
-    """Encode all RVEs with frozen VQ-VAE once and cache (N, 16, 8, 8) latents & (N, 8, 8) indices."""
+    """Encode all RVEs with frozen VQ-VAE once and cache (N, C, H, W) latents & (N, H, W) indices."""
     cache_path = Path(cache_path)
     ckpt_mtime = float(Path(vqvae_ckpt_path).stat().st_mtime) if Path(vqvae_ckpt_path).exists() else -1.0
 
+    # Infer expected channel count directly from loaded VQ-VAE
+    vqvae.eval()
+    expected_c = int(getattr(vqvae.codebook, "dim", -1))
+
     if cache_path.exists() and not force_recompute:
         cached = torch.load(cache_path, map_location="cpu", weights_only=False)
+        z_cached = cached.get("z_quant", None)
+        shape_ok = (
+            z_cached is not None
+            and z_cached.ndim == 4
+            and (expected_c <= 0 or z_cached.shape[1] == expected_c)
+        )
         if (
-            len(cached.get("sample_ids", [])) == len(df)
+            shape_ok
+            and len(cached.get("sample_ids", [])) == len(df)
             and cached.get("sample_ids") == df["sample_id"].astype(int).tolist()
             and abs(float(cached.get("vqvae_ckpt_mtime", -2.0)) - ckpt_mtime) < 1e-3
         ):
-            print(f"[CACHE] Loaded pre-encoded VQ-VAE latents ({cached['z_quant'].shape}) from {cache_path}")
+            print(f"[CACHE] Loaded pre-encoded VQ-VAE latents ({tuple(z_cached.shape)}) from {cache_path}")
             return cached
+        print(f"[CACHE] Existing {cache_path.name} is stale or mismatched; recomputing with current VQ-VAE...")
 
-    vqvae.eval()
+    amp_enabled, amp_dtype, _ = get_amp_config(device, use_amp=use_amp)
     ds = MicrostructureImageDataset(df, dataset_root=dataset_root, augment=False)
     dl = DataLoader(ds, batch_size=batch_size, shuffle=False, num_workers=num_workers, pin_memory=(device.type == "cuda"))
 
@@ -824,16 +931,20 @@ def encode_and_cache_latents(
 
     for imgs, sids in dl:
         imgs = imgs.to(device, non_blocking=True)
-        z_q, inds = vqvae.encode_z(imgs)
+        with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp_enabled):
+            z_q, inds = vqvae.encode_z(imgs)
         z_quant_list.append(z_q.detach().cpu().float())
         indices_list.append(inds.detach().cpu().long())
         sample_ids_out.extend(int(s) for s in sids)
 
-    z_quant = torch.cat(z_quant_list, dim=0)  # (N, 16, 8, 8)
-    indices = torch.cat(indices_list, dim=0)  # (N, 8, 8)
+    z_quant = torch.cat(z_quant_list, dim=0)  # (N, C, H, W), e.g. (2000, 64, 16, 16)
+    indices = torch.cat(indices_list, dim=0)  # (N, H, W), e.g. (2000, 16, 16)
+    latent_shape = tuple(int(d) for d in z_quant.shape[1:])  # (C, H, W)
     payload = {
         "z_quant": z_quant,
         "indices": indices,
+        "latent_shape": latent_shape,
+        "vqvae_hidden_dim": int(z_quant.shape[1]),
         "sample_ids": sample_ids_out,
         "vqvae_ckpt_path": str(vqvae_ckpt_path),
         "vqvae_ckpt_mtime": ckpt_mtime,

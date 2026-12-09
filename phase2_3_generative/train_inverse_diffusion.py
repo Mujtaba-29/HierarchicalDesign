@@ -138,13 +138,28 @@ def _select_inverse_targets(
 
 
 def _load_optional_forward_surrogate(
-    models_dir: Path, device: torch.device
+    models_dir: Path,
+    device: torch.device,
+    expected_latent_channels: Optional[int] = None,
+    expected_latent_seq_len: Optional[int] = None,
 ) -> Optional[Tuple[torch.nn.Module, du.StressScaler, du.LatentScaler]]:
     fwd_ckpt_path = models_dir / "forward_diffusion_best.pt"
     if not fwd_ckpt_path.exists():
         return None
     ckpt = torch.load(fwd_ckpt_path, map_location=device, weights_only=False)
     cfg = ckpt["model_config"]
+    if expected_latent_channels is not None and int(cfg["text_embed_dim"]) != int(expected_latent_channels):
+        print(
+            f"[WARN] Skipping stale forward_diffusion_best.pt: latent_channels={cfg['text_embed_dim']} "
+            f"!= expected {expected_latent_channels}."
+        )
+        return None
+    if expected_latent_seq_len is not None and int(cfg["max_text_len"]) != int(expected_latent_seq_len):
+        print(
+            f"[WARN] Skipping stale forward_diffusion_best.pt: latent_seq_len={cfg['max_text_len']} "
+            f"!= expected {expected_latent_seq_len}."
+        )
+        return None
     model, _ = du.build_forward_diffusion(
         device=device,
         timesteps=cfg["timesteps"],
@@ -154,6 +169,10 @@ def _load_optional_forward_surrogate(
         latent_seq_len=cfg["max_text_len"],
         latent_channels=cfg["text_embed_dim"],
     )
+    ok, reason = du.is_state_dict_compatible(ckpt.get("ema_state_dict", {}), model.state_dict())
+    if not ok:
+        print(f"[WARN] Skipping incompatible forward_diffusion_best.pt ({reason}).")
+        return None
     model.load_state_dict(ckpt["ema_state_dict"])
     model.eval()
     s_scaler = du.StressScaler.from_dict(ckpt["stress_scaler"])
@@ -303,12 +322,14 @@ def train_inverse_diffusion(
         cache_path=cache_path,
         vqvae_ckpt_path=vqvae_ckpt,
         device=device,
-        batch_size=16,
+        batch_size=8,
+        use_amp=use_amp,
     )
 
-    z_all = latent_cache["z_quant"]  # (N, 16, 8, 8)
+    z_all = latent_cache["z_quant"]  # (N, C, H, W), e.g. (2000, 64, 16, 16)
     n_total, z_ch, z_h, z_w = z_all.shape
-    z_flat_all = z_all.reshape(n_total, z_ch, z_h * z_w)  # (N, 16, 64)
+    z_seq_len = z_h * z_w
+    z_flat_all = z_all.reshape(n_total, z_ch, z_seq_len)  # (N, C, H*W), e.g. (2000, 64, 256)
     stresses_all = du.parse_stress_column(df["stresses"])  # (N, 32)
 
     # Fit scalers STRICTLY on train split (zero leakage!)
@@ -335,7 +356,7 @@ def train_inverse_diffusion(
         timesteps=timesteps,
         dim=unet_dim,
         pred_dim=z_ch,
-        max_length=z_h * z_w,
+        max_length=z_seq_len,
         stress_seq_len=du.NUM_STRAIN_POINTS,
         cond_base_dim=16,
     )
@@ -346,7 +367,7 @@ def train_inverse_diffusion(
         timesteps=timesteps,
         dim=unet_dim,
         pred_dim=z_ch,
-        max_length=z_h * z_w,
+        max_length=z_seq_len,
         stress_seq_len=du.NUM_STRAIN_POINTS,
         cond_base_dim=16,
     )
@@ -367,19 +388,27 @@ def train_inverse_diffusion(
 
     if resume and last_ckpt_path.exists():
         ckpt = torch.load(last_ckpt_path, map_location=device, weights_only=False)
-        model.load_state_dict(ckpt["model_state_dict"])
-        ema.load_state_dict(ckpt["ema_state_dict"])
-        optimizer.load_state_dict(ckpt["optimizer_state_dict"])
-        if "scheduler_state_dict" in ckpt:
-            scheduler.load_state_dict(ckpt["scheduler_state_dict"])
-        start_epoch = int(ckpt.get("epoch", 0)) + 1
-        best_val_loss = float(ckpt.get("best_val_loss", float("inf")))
-        if history_csv_path.exists():
-            history_rows = pd.read_csv(history_csv_path).to_dict(orient="records")
-        print(f"[RESUME] Resuming Inverse Diffusion from epoch {start_epoch}/{epochs} (best_val_loss={best_val_loss:.6f})")
+        ok, reason = du.is_state_dict_compatible(ckpt.get("model_state_dict", {}), model.state_dict())
+        if ok:
+            model.load_state_dict(ckpt["model_state_dict"])
+            ema.load_state_dict(ckpt["ema_state_dict"])
+            optimizer.load_state_dict(ckpt["optimizer_state_dict"])
+            if "scheduler_state_dict" in ckpt:
+                scheduler.load_state_dict(ckpt["scheduler_state_dict"])
+            start_epoch = int(ckpt.get("epoch", 0)) + 1
+            best_val_loss = float(ckpt.get("best_val_loss", float("inf")))
+            if history_csv_path.exists():
+                history_rows = pd.read_csv(history_csv_path).to_dict(orient="records")
+            print(f"[RESUME] Resuming Inverse Diffusion from epoch {start_epoch}/{epochs} (best_val_loss={best_val_loss:.6f})")
+        else:
+            print(f"[STALE CHECKPOINT GUARD] Ignoring incompatible {last_ckpt_path.name} ({reason}); starting fresh.")
+            for stale_p in (last_ckpt_path, best_ckpt_path, history_csv_path):
+                if stale_p.exists():
+                    stale_p.unlink()
 
     print(
         f"[Phase 3B Inverse Diffusion] device={device}, amp={amp_enabled} ({amp_dtype}), "
+        f"latent=({z_ch}, {z_h}, {z_w}) -> seq=({z_ch}, {z_seq_len}), "
         f"train={len(train_idx)}, val={len(val_idx)}, test={len(test_idx)}, "
         f"z_scale={latent_scaler.scale:.4f}, cond_scale={cond_scale}"
     )
@@ -392,7 +421,7 @@ def train_inverse_diffusion(
 
         for z_batch, s_batch, _ in train_loader:
             s_cond = s_batch.to(device, non_blocking=True)    # (B, 32)
-            z_target = z_batch.to(device, non_blocking=True)  # (B, 16, 64)
+            z_target = z_batch.to(device, non_blocking=True)  # (B, C, H*W)
 
             optimizer.zero_grad(set_to_none=True)
             with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp_enabled):
@@ -450,6 +479,7 @@ def train_inverse_diffusion(
                     "epoch": epoch,
                     "best_val_loss": best_val_loss,
                     "model_config": model_cfg,
+                    "latent_shape": [int(z_ch), int(z_h), int(z_w)],
                     "stress_scaler": stress_scaler.to_dict(),
                     "latent_scaler": latent_scaler.to_dict(),
                     "vqvae_ckpt": str(vqvae_ckpt),
@@ -466,6 +496,7 @@ def train_inverse_diffusion(
                     "epoch": epoch,
                     "best_val_loss": best_val_loss,
                     "model_config": model_cfg,
+                    "latent_shape": [int(z_ch), int(z_h), int(z_w)],
                     "stress_scaler": stress_scaler.to_dict(),
                     "latent_scaler": latent_scaler.to_dict(),
                     "model_state_dict": model.state_dict(),
@@ -498,7 +529,12 @@ def train_inverse_diffusion(
     eval_model.eval()
 
     vqvae_dec = vqvae_cpu.to(device).eval()
-    fwd_surrogate = _load_optional_forward_surrogate(models_dir, device=device)
+    fwd_surrogate = _load_optional_forward_surrogate(
+        models_dir,
+        device=device,
+        expected_latent_channels=z_ch,
+        expected_latent_seq_len=z_seq_len,
+    )
 
     df_test = df.iloc[test_idx].reset_index(drop=True)
     targets = _select_inverse_targets(df_test, stresses_all[test_idx], max_targets=n_targets)
@@ -519,18 +555,27 @@ def train_inverse_diffusion(
         for tgt in targets:
             tname = tgt["target_name"]
             c_norm = torch.from_numpy(stress_scaler.transform(tgt["curve_mpa"][None, :])).repeat(n_candidates, 1).to(device)
-            z_gen_norm = eval_model.sample(c_norm, stop_at_unet_number=1, cond_scale=cond_scale)  # (K, 16, 64)
+            z_gen_norm = eval_model.sample(c_norm, stop_at_unet_number=1, cond_scale=cond_scale)  # (K, C, H*W)
             z_gen = latent_scaler.inverse_transform(z_gen_norm).reshape(n_candidates, z_ch, z_h, z_w)
 
-            # Snap to VQ-VAE discrete codebook and decode to 512x512 RGB
-            imgs_hat, z_snapped = vqvae_dec.decode_snapped(z_gen)
-            imgs_01 = du.unscale_image(imgs_hat.float()).permute(0, 2, 3, 1).cpu().numpy()
+            # Snap to VQ-VAE discrete codebook and decode to 512x512 RGB in VRAM-safe micro-batches of 2
+            imgs_chunks: List[torch.Tensor] = []
+            z_snap_chunks: List[torch.Tensor] = []
+            for d_start in range(0, n_candidates, 2):
+                d_end = min(d_start + 2, n_candidates)
+                with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp_enabled):
+                    im_c, zs_c = vqvae_dec.decode_snapped(z_gen[d_start:d_end])
+                imgs_chunks.append(im_c.float())
+                z_snap_chunks.append(zs_c.float())
+            imgs_hat = torch.cat(imgs_chunks, dim=0)
+            z_snapped = torch.cat(z_snap_chunks, dim=0)
+            imgs_01 = du.unscale_image(imgs_hat).permute(0, 2, 3, 1).cpu().numpy()
 
             # Optional fast surrogate screening via Phase 3A forward diffusion
             surrogate_curves = None
             if fwd_surrogate is not None:
                 fwd_model, fwd_s_scaler, fwd_z_scaler = fwd_surrogate
-                z_snap_flat = z_snapped.reshape(n_candidates, z_ch, z_h * z_w)
+                z_snap_flat = z_snapped.reshape(n_candidates, z_ch, z_seq_len)
                 z_snap_norm = fwd_z_scaler.transform(z_snap_flat)
                 out_fwd_norm = fwd_model.sample(z_snap_norm, stop_at_unet_number=1, cond_scale=1.0)
                 surrogate_curves = fwd_s_scaler.inverse_transform(

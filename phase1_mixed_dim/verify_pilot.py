@@ -287,29 +287,31 @@ def run_pilot_verification() -> Dict[str, Any]:
     # Save 2x4 contact sheet
     _render_contact_sheet(rgb_list, PILOT_SPECS, infos, contact_sheet_path)
 
-    # Generate LAMMPS data.rve and in.compress for sample 0
+    # Generate LAMMPS data.rve and in.compress for sample 0 (default stride=4)
     assert rve_sample0 is not None
     lmp_summary = rve_lmp.rve_to_lammps(
         rve_4ch=rve_sample0,
         out_dir=lammps_sample0_dir,
-        stride=1,
+        stride=rve_lmp.DEFAULT_STRIDE,
         vel_seed=rve_lmp.DEFAULT_VEL_SEED,
         run_lammps=False,
     )
 
     data_rve_path = Path(lmp_summary["data_file"])
     in_compress_path = Path(lmp_summary["input_script"])
-    expected_atoms_s0 = int(np.count_nonzero(rve_sample0.sum(axis=-1)))
     in_text = in_compress_path.read_text(encoding="utf-8")
+    box_s0 = lmp_summary["box_angstrom"]
     checks["lammps_sample0_files_ok"] = (
         data_rve_path.exists()
         and in_compress_path.exists()
-        and lmp_summary["n_atoms"] == expected_atoms_s0
+        and lmp_summary["n_atoms"] > 0
         and lmp_summary["n_bonds"] > 0
+        and abs((box_s0["zhi"] - box_s0["zlo"]) - 5.0) < 1e-6
         and len(lmp_summary["strain_points"]) == 32
         and abs(lmp_summary["strain_points"][-1] - 0.60) < 1e-6
         and "pair_style      lj/cut" in in_text
         and "bond_style      harmonic" in in_text
+        and "variable        sig_corr equal v_sig_raw-${s0}" in in_text
     )
 
     lammps_bin = rve_lmp.detect_lammps_executable()
@@ -341,12 +343,16 @@ def run_pilot_verification() -> Dict[str, Any]:
             "spacer_band_radius_px": rve_gen.SPACER_BAND_RADIUS_PX,
             "lammps_units": "metal",
             "lammps_atom_style": "bond",
+            "lammps_default_stride": rve_lmp.DEFAULT_STRIDE,
+            "lammps_slab_thickness_A": rve_lmp.PIXEL_SIZE_ANGSTROM,
             "lammps_num_strain_points": rve_lmp.NUM_STRAIN_POINTS,
             "lammps_max_compressive_strain": rve_lmp.MAX_COMPRESSIVE_STRAIN,
+            "lammps_anneal_start_K": rve_lmp.ANNEAL_START_K,
             "lammps_temperature_K": rve_lmp.TEMPERATURE_K,
-            "lammps_timestep_ps": rve_lmp.TIMESTEP_PS,
+            "lammps_base_timestep_ps": rve_lmp.TIMESTEP_PS,
+            "lammps_default_timestep_ps": rve_lmp.TIMESTEP_PS * rve_lmp.DEFAULT_STRIDE,
             "lammps_vel_seed": rve_lmp.DEFAULT_VEL_SEED,
-            "lammps_lj_cutoff_A": rve_lmp.LJ_CUTOFF_A,
+            "lammps_lj_base_cutoff_A": rve_lmp.LJ_CUTOFF_A,
             "lammps_bond_k_orth_eV_A2": {str(k): v for k, v in rve_lmp.BOND_K_ORTH.items()},
             "lammps_atom_masses_g_mol": {
                 str(k): {"mass": v[0], "phase": v[1]} for k, v in rve_lmp.ATOM_MASSES.items()

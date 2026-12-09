@@ -72,75 +72,83 @@ In pure 2D nanosheet assemblies, strong $\pi$–$\pi$ attraction causes parallel
 
 ## 4. Coarse-Grained LAMMPS Force Field & Pixel-to-Atom Mapping
 
-### 4.1 Unit System and Coordinate Mapping
+### 4.1 Unit System, Spatial Coarsening (`stride = 4`), and Coordinate Mapping
 - **LAMMPS units**: `units metal` (distance: $\text{\AA}$, energy: $\text{eV}$, time: $\text{ps}$, mass: $\text{g/mol}$, pressure/stress: $\text{bar}$ where $1\text{ MPa} = 10\text{ bar}$).
 - **Atom style**: `atom_style bond`.
-- **Pixel-to-atom mapping**: For stride $s \in \mathbb{Z}^+$ (default $s = 1$, preserving full $512 \times 512$ resolution with lattice spacing $a_0 = 5.0 \cdot s\text{ \AA}$), each occupied pixel at row $r \in [0, N_y-1]$ and column $c \in [0, N_x-1]$ becomes one coarse-grained bead at:
+- **Default spatial coarsening (`stride = 4`)**: While full $512 \times 512$ RGB composites and `.npy` arrays are always preserved for VQ-VAE/diffusion training, LAMMPS coarse-graining defaults to **`stride = 4`** ($128 \times 128$ CG grid, bead spacing $a_0 = 5.0 \cdot s = 20.0\text{ \AA} = 2.0\text{ nm/bead}$, configurable via `--stride`). Coarsening uses **25%-occupancy dominant-phase pooling** ($\ge 4/16$ occupied pixels per $4 \times 4$ block) so thin $3\text{ px}$ 1D tubes and $4\text{ px}$ 2D sheets remain mechanically continuous without 1-pixel edge dilation bloat.
+- **Stride-invariant slab thickness**: Out-of-plane box thickness is held fixed at $L_z = 5.0\text{ \AA}$ ($z \in [-2.5, +2.5]\text{ \AA}$) regardless of `stride`, while bead mass scales as $s^2$ (`16×` at `stride = 4`). Both effective bulk mass density $\rho = m / (a_0^2 L_z)$ and 2D elastic modulus $E_{2\text{D}} \sim K / L_z$ remain invariant across strides.
+- **Pixel-to-atom mapping**: Each occupied coarse-grained cell at row $r \in [0, N_y-1]$ and column $c \in [0, N_x-1]$ becomes one coarse-grained bead at:
   $$x = (c + 0.5)\,a_0, \qquad y = (N_y - 1 - r + 0.5)\,a_0, \qquad z = 0.0$$
   Row inversion maps the top of the image ($r = 0$) to $+y$ so MD trajectories match visual image orientation.
 
 ### 4.2 Coarse-Grained Bead Masses
-Each bead represents a $0.125\text{ nm}^3$ ($s=1$) coarse-grained element (scaled by $s^2$ if downsampled):
+Base bead masses below correspond to a $0.125\text{ nm}^3$ element at $s=1$ and scale by $s^2$ (`×16` at default $s = 4$) to preserve constant bulk density at fixed $L_z = 5.0\text{ \AA}$:
 
-| Atom Type | Filler Phase | Bead Mass $m_i$ (g/mol) | Effective Bulk Density ($\text{g/cm}^3$) |
-| :---: | :--- | :---: | :---: |
-| `1` | `0D_dots` | `240.0` | `3.19` |
-| `2` | `1D_tubes` | `120.0` | `1.59` |
-| `3` | `2D_sheets` | `160.0` | `2.13` |
-| `4` | `3D_flakes` | `320.0` | `4.25` |
+| Atom Type | Filler Phase | Base Mass ($s=1$, g/mol) | Default Mass ($s=4$, g/mol) | Effective Bulk Density ($\text{g/cm}^3$) |
+| :---: | :--- | :---: | :---: | :---: |
+| `1` | `0D_dots` | `240.0` | `3840.0` | `3.19` |
+| `2` | `1D_tubes` | `120.0` | `1920.0` | `1.59` |
+| `3` | `2D_sheets` | `160.0` | `2560.0` | `2.13` |
+| `4` | `3D_flakes` | `320.0` | `5120.0` | `4.25` |
 
 ### 4.3 Intra-Filler Harmonic Bond Potential (`bond_style harmonic`)
-Intra-filler covalent/elastic cohesion is modeled with harmonic springs $E_{\text{bond}}(r) = K\,(r - r_0)^2$ between periodic 8-connected neighbor pixels belonging to the **same filler channel**. Including both orthogonal ($r_0 = a_0$) and diagonal ($r_0 = \sqrt{2}\,a_0$) springs with $K_{\text{diag}} = K_{\text{orth}} / 2$ provides nonzero 2D shear rigidity and avoids zero-energy square-grid collapse.
+Intra-filler covalent/elastic cohesion is modeled with harmonic springs $E_{\text{bond}}(r) = K\,(r - r_0)^2$ between periodic 8-connected neighbor cells belonging to the **same filler channel**. Including both orthogonal ($r_0 = a_0$) and diagonal ($r_0 = \sqrt{2}\,a_0$) springs with $K_{\text{diag}} = K_{\text{orth}} / 2$ provides nonzero 2D shear rigidity and avoids zero-energy square-grid collapse.
 
-| Bond Type | Connectivity | Phase | Equilibrium Length $r_0$ ($\text{\AA}$, $s=1$) | Stiffness $K$ ($\text{eV/\AA}^2$) |
-| :---: | :--- | :--- | :---: | :---: |
-| `1` | Orthogonal (4-conn) | `0D_dots` | `5.000000` | `3.50` |
-| `2` | Orthogonal (4-conn) | `1D_tubes` | `5.000000` | `6.00` |
-| `3` | Orthogonal (4-conn) | `2D_sheets` | `5.000000` | `5.00` |
-| `4` | Orthogonal (4-conn) | `3D_flakes` | `5.000000` | `4.00` |
-| `5` | Diagonal (8-conn) | `0D_dots` | `7.071068` | `1.75` |
-| `6` | Diagonal (8-conn) | `1D_tubes` | `7.071068` | `3.00` |
-| `7` | Diagonal (8-conn) | `2D_sheets` | `7.071068` | `2.50` |
-| `8` | Diagonal (8-conn) | `3D_flakes` | `7.071068` | `2.00` |
+| Bond Type | Connectivity | Phase | $r_0$ ($s=1$, $\text{\AA}$) | $r_0$ ($s=4$, $\text{\AA}$) | Stiffness $K$ ($\text{eV/\AA}^2$) |
+| :---: | :--- | :--- | :---: | :---: | :---: |
+| `1` | Orthogonal (4-conn) | `0D_dots` | `5.000000` | `20.000000` | `3.50` |
+| `2` | Orthogonal (4-conn) | `1D_tubes` | `5.000000` | `20.000000` | `6.00` |
+| `3` | Orthogonal (4-conn) | `2D_sheets` | `5.000000` | `20.000000` | `5.00` |
+| `4` | Orthogonal (4-conn) | `3D_flakes` | `5.000000` | `20.000000` | `4.00` |
+| `5` | Diagonal (8-conn) | `0D_dots` | `7.071068` | `28.284271` | `1.75` |
+| `6` | Diagonal (8-conn) | `1D_tubes` | `7.071068` | `28.284271` | `3.00` |
+| `7` | Diagonal (8-conn) | `2D_sheets` | `7.071068` | `28.284271` | `2.50` |
+| `8` | Diagonal (8-conn) | `3D_flakes` | `7.071068` | `28.284271` | `2.00` |
 
 - `special_bonds lj 0.0 1.0 1.0` excludes 1–2 harmonically bonded pairs from non-bonded LJ forces so intra-filler elasticity is controlled cleanly by the harmonic springs.
 
 ### 4.4 Inter-Dimensional & Non-Bonded Lennard-Jones Potential (`pair_style lj/cut`)
 All non-bonded intra-dimensional contacts (e.g., sheet-to-sheet restacking, tube-to-tube bundling) and all inter-dimensional interfaces (e.g., 0D-to-2D spacer pinning, 1D-to-2D load bridging) interact via shifted 12–6 Lennard-Jones potentials:
-$$V_{\text{LJ}}(r) = 4\varepsilon_{ij}\left[\left(\frac{\sigma_{ij}}{r}\right)^{12} - \left(\frac{\sigma_{ij}}{r}\right)^{6}\right], \qquad r < r_c = 12.5\text{ \AA} \quad (\text{with }\texttt{pair\_modify shift yes})$$
+$$V_{\text{LJ}}(r) = 4\varepsilon_{ij}\left[\left(\frac{\sigma_{ij}}{r}\right)^{12} - \left(\frac{\sigma_{ij}}{r}\right)^{6}\right], \qquad r < r_c = 12.5 \cdot s\text{ \AA} \quad (\text{with }\texttt{pair\_modify shift yes})$$
 
-The baseline self-diameter is chosen as $\sigma_0 = a_0 / 2^{1/6} = 4.454494\text{ \AA}$ so the LJ minimum lies at $r_{\min} = 5.0\text{ \AA} = a_0$, minimizing initial overlap stress at $t = 0$. Cross-dimensional spacer pairs `(1, 3)` and `(2, 3)` use a slightly enlarged $\sigma_{ij} = 4.60\text{ \AA}$ ($r_{\min} \approx 5.16\text{ \AA}$) and elevated adhesion $\varepsilon_{ij}$ to model steric gallery propping and interfacial load transfer.
+Both $\sigma_{ij}$ and cutoff $r_c$ scale linearly with stride $s$ (`50.0 Å` cutoff at default `s = 4`). The baseline self-diameter is $\sigma_0 = a_0 / 2^{1/6}$ (`4.4545 Å` at `s = 1`, `17.8180 Å` at `s = 4`) so the LJ minimum lies exactly at $r_{\min} = a_0$, minimizing initial overlap stress at $t = 0$. Cross-dimensional spacer pairs `(1, 3)` and `(2, 3)` use a slightly enlarged base $\sigma_{ij} = 4.60\text{ \AA}$ ($18.40\text{ \AA}$ at `s = 4`) and elevated adhesion $\varepsilon_{ij}$ to model steric gallery propping and interfacial load transfer.
 
-| Pair $(i, j)$ | Interface | $\varepsilon_{ij}$ (eV) | $\sigma_{ij}$ ($\text{\AA}$) | Cutoff $r_c$ ($\text{\AA}$) | Physical Role |
+| Pair $(i, j)$ | Interface | $\varepsilon_{ij}$ (eV) | Base $\sigma_{ij}$ ($s=1$, $\text{\AA}$) | Default $\sigma_{ij}$ ($s=4$, $\text{\AA}$) | Physical Role |
 | :---: | :--- | :---: | :---: | :---: | :--- |
-| `(1, 1)` | 0D–0D | `0.040` | `4.4545` | `12.5` | Weak nanoparticle dispersion |
-| `(2, 2)` | 1D–1D | `0.065` | `4.4545` | `12.5` | Tube–tube van der Waals bundling |
-| `(3, 3)` | 2D–2D | `0.110` | `4.4545` | `12.5` | Strong $\pi$–$\pi$ sheet restacking |
-| `(4, 4)` | 3D–3D | `0.055` | `4.4545` | `12.5` | Flake–flake steric contact |
-| `(1, 2)` | 0D–1D | `0.055` | `4.4545` | `12.5` | Dot–tube interfacial contact |
-| `(1, 3)` | 0D–2D | `0.085` | `4.6000` | `12.5` | Anti-restacking dot pinning on 2D sheets |
-| `(1, 4)` | 0D–3D | `0.050` | `4.4545` | `12.5` | Dot–flake contact |
-| `(2, 3)` | 1D–2D | `0.095` | `4.6000` | `12.5` | Interfacial tube–sheet load bridging |
-| `(2, 4)` | 1D–3D | `0.060` | `4.4545` | `12.5` | Tube–flake entanglement |
-| `(3, 4)` | 2D–3D | `0.075` | `4.5000` | `12.5` | Sheet–flake interfacial friction |
+| `(1, 1)` | 0D–0D | `0.040` | `4.4545` | `17.8180` | Weak nanoparticle dispersion |
+| `(2, 2)` | 1D–1D | `0.065` | `4.4545` | `17.8180` | Tube–tube van der Waals bundling |
+| `(3, 3)` | 2D–2D | `0.110` | `4.4545` | `17.8180` | Strong $\pi$–$\pi$ sheet restacking |
+| `(4, 4)` | 3D–3D | `0.055` | `4.4545` | `17.8180` | Flake–flake steric contact |
+| `(1, 2)` | 0D–1D | `0.055` | `4.4545` | `17.8180` | Dot–tube interfacial contact |
+| `(1, 3)` | 0D–2D | `0.085` | `4.6000` | `18.4000` | Anti-restacking dot pinning on 2D sheets |
+| `(1, 4)` | 0D–3D | `0.050` | `4.4545` | `17.8180` | Dot–flake contact |
+| `(2, 3)` | 1D–2D | `0.095` | `4.6000` | `18.4000` | Interfacial tube–sheet load bridging |
+| `(2, 4)` | 1D–3D | `0.060` | `4.4545` | `17.8180` | Tube–flake entanglement |
+| `(3, 4)` | 2D–3D | `0.075` | `4.5000` | `18.0000` | Sheet–flake interfacial friction |
 
 *(All 4 atom types and 8 bond types are always declared in `data.rve` even for pure single-phase RVEs, ensuring a single invariant `in.compress` force-field definition across all samples.)*
 
 ---
 
-## 5. 32-Step Uniaxial Compressive Strain Protocol
+## 5. Zero-Stress Reference State & 32-Step Compressive Strain Protocol
 
-1. **Energy Minimization**: Conjugate-gradient (`min_style cg`, `minimize 1.0e-6 1.0e-8 2000 10000`) with `fix enforce2d` to relax initial pixel-grid boundary edges.
-2. **NVT Thermal Equilibration**: $T = 300\text{ K}$, timestep $\Delta t = 0.005\text{ ps}$, Nosé–Hoover thermostat (`fix nvt temp 300.0 300.0 0.5`) for `2000` steps ($10\text{ ps}$), zeroing linear momentum (`velocity all zero linear`).
-3. **Reference Point ($k = 0$)**: Record initial box length $L_{y,0} = \text{ly}$ and average compressive stress $\sigma_0$ over `500` steps at $\varepsilon_0 = 0.000000$.
-4. **31 Incremental Uniaxial $y$-Compression Steps ($k = 1, \dots, 31$)**:
-   - Target engineering compressive strain at step $k$:
+To prevent initial thermal pre-stress and residual grid-edge overlap artifacts from producing negative apparent moduli at $\varepsilon \in [0.00, 0.10]$, the simulation uses a quasi-static damped-minimization compression protocol (consistent with Section 4.4 of Buehler 2023) while keeping the RVE box fixed during initial relaxation so designed porosity $\phi_{\text{total}}$ is preserved:
+
+1. **Stage 1 — Initial Zero-Stress Reference Relaxation ($\varepsilon = 0$)**:
+   - **Pre-minimization**: Conjugate-gradient minimization (`min_style cg`, `minimize 1.0e-6 1.0e-8 800 3000`) with `fix enforce2d` to eliminate initial grid-edge overlaps.
+   - **Gentle damped anneal**: Brief low-temperature Langevin quench from $50\text{ K} \to 10\text{ K}$ (`fix nve` + `fix langevin`, `150` steps, scaled timestep $\Delta t = 0.005 \cdot s = 0.020\text{ ps}$ at $s=4$, since $T_{\text{vib}} \propto \sqrt{m/K} \propto s$) to break symmetric metastable contacts.
+   - **Post-anneal CG minimization**: Second CG minimization (`minimize 1.0e-6 1.0e-8 800 3000`) to reach a stationary, noise-free reference configuration at $\varepsilon_0 = 0.00$.
+2. **Zero-Baseline Stress Reference ($k = 0$)**:
+   - Record reference box height $L_{y,0} = \text{ly}$ and residual reference pressure $\sigma_0 = 0.1 \times P_{yy}(\varepsilon = 0)$ (MPa, where $1\text{ bar} = 0.1\text{ MPa}$ and $P_{yy} > 0$ in compression).
+   - Define the baseline-corrected engineering compressive stress at every step $k = 0, \dots, 31$:
+     $$\sigma_{\text{corr}}(\varepsilon_k) = \sigma_{yy}(\varepsilon_k) - \sigma_0 \qquad \bigl(\sigma_{\text{corr}}(0) \equiv 0\bigr)$$
+   - Both $\sigma_{\text{corr}}$ (`stress_yy_MPa`, column 3) and raw $\sigma_{yy}$ (`stress_raw_MPa`, column 4) are recorded in `stress_strain.dat`.
+3. **Stage 2 — 31 Incremental Compression & Damped Minimization Steps ($k = 1, \dots, 31$)**:
+   - Target engineering compressive strain:
      $$\varepsilon_k = k \cdot \Delta\varepsilon, \qquad \Delta\varepsilon = \frac{0.60}{31} \approx 0.01935484, \qquad \varepsilon_{31} = 0.600000$$
-   - Each increment reduces $L_y$ linearly by $\Delta L_y = -L_{y,0}\,\Delta\varepsilon$ via `fix deform all y delta 0.0 ${dy_step} remap x units box` over `N_deform = 1000` steps ($5.0\text{ ps}$), while keeping $L_x$ fixed (plane-strain lateral confinement, matching the confined compression boundary condition) and maintaining $T = 300\text{ K}$.
-   - Following each deformation ramp, `fix deform` is removed (`unfix`) and the system relaxes/averages for `N_relax = 500` steps ($2.5\text{ ps}$) to evaluate quasi-equilibrated virial stress.
-   - **Stress sign convention and units**: In LAMMPS `units metal`, `pyy` is reported in bars with positive values corresponding to compression. Engineering compressive stress in MPa is therefore computed as:
-     $$\sigma_{yy,k}\;(\text{MPa}) = 0.1 \times \langle P_{yy} \rangle_k$$
-     and written at each of the 32 points ($k = 0, \dots, 31$) to `stress_strain.dat`.
+   - Each increment compresses $L_y$ linearly by $\Delta L_y = -L_{y,0}\,\Delta\varepsilon$ via `fix deform all y delta 0.0 ${dy_step} remap x units box` over `100` damped Langevin steps ($T = 10\text{ K}$, $L_x$ fixed in plane-strain confinement), followed immediately by `unfix fdef` and gentle CG minimization (`min_style cg`, `minimize 1.0e-5 1.0e-7 150 600`) before recording $\sigma_{\text{corr}}(\varepsilon_k)$.
+   - **Effective Elastic Modulus Extraction**: `compute_mechanical_metrics` computes `youngs_modulus` (MPa) via zero-intercept least-squares regression of $\sigma_{\text{corr}}(\varepsilon)$ on the elastic regime $\varepsilon \in [0.00, 0.10]$ (with non-negative compaction-onset fallback if an ultra-sparse disconnected sample exhibits a zero-stress toe region), and compressive toughness $U = \int_0^{0.60} \max(\sigma_{\text{corr}}(\varepsilon), 0)\,d\varepsilon$ ($\text{MJ/m}^3$).
+   - **Batch Throughput**: At default `stride = 4` running in local `/tmp/lammps_work/` scratch space, each 32-point simulation completes in **~14–28 seconds** per CPU core (~1.5–2 hours for 2,000 samples across 8 Colab Pro cores).
 
 ---
 

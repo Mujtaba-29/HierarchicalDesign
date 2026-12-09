@@ -71,20 +71,29 @@ NUM_COMPRESS_INCREMENTS: int = NUM_STRAIN_POINTS - 1  # 31 increments
 MAX_COMPRESSIVE_STRAIN: float = 0.60
 STRAIN_GRID: np.ndarray = np.linspace(0.0, MAX_COMPRESSIVE_STRAIN, NUM_STRAIN_POINTS)
 
-# MD integration & protocol parameters
-TEMPERATURE_K: float = 300.0
-TIMESTEP_PS: float = 0.005
-TDAMP_PS: float = 0.5
-EQUIL_STEPS: int = 2000
-DEFORM_STEPS_PER_INC: int = 1000
-RELAX_STEPS_PER_INC: int = 500
-AVE_EVERY: int = 10
-AVE_REPEAT: int = RELAX_STEPS_PER_INC // AVE_EVERY  # 50
+# Default spatial coarsening stride: 4 -> 2.0 nm/bead (fixed Lz = 5.0 A preserves modulus/density)
+DEFAULT_STRIDE: int = 4
+
+# MD integration & quasi-static damped minimization protocol parameters (Buehler 2023, Sec. 4.4)
+ANNEAL_START_K: float = 50.0
+TEMPERATURE_K: float = 10.0       # Low-T Langevin damping during incremental deformation
+TIMESTEP_PS: float = 0.005        # Base timestep at stride=1 (scaled linearly with stride ~ sqrt(m))
+TDAMP_PS: float = 0.5             # Base Langevin damping time at stride=1 (scaled with stride)
+EQUIL_STEPS: int = 150            # Brief damped thermal anneal between initial CG minimizations
+DEFORM_STEPS_PER_INC: int = 100   # Damped dynamic ramp steps per strain increment
+MIN_MAXITER_INIT: int = 800
+MIN_MAXEVAL_INIT: int = 3000
+MIN_MAXITER_STEP: int = 150
+MIN_MAXEVAL_STEP: int = 600
 DEFAULT_VEL_SEED: int = 4928459
 
 
 def _downsample_rve(rve_4ch: np.ndarray, stride: int) -> np.ndarray:
-    """Optionally coarsen a (H, W, 4) RVE by integer stride via dominant-phase pooling."""
+    """Coarsen a (H, W, 4) RVE by integer stride using 25%-occupancy dominant-phase pooling.
+
+    A 25% block-occupancy threshold (4/16 px at stride=4) preserves thin 3-px 1D tubes
+    and 4-px 2D sheets as connected networks while preventing 1-px edge dilation bloat.
+    """
     if stride == 1:
         return rve_4ch
     h, w, c = rve_4ch.shape
@@ -95,8 +104,9 @@ def _downsample_rve(rve_4ch: np.ndarray, stride: int) -> np.ndarray:
     counts = blocks.sum(axis=(1, 3))  # (h_new, w_new, 4)
     total = counts.sum(axis=-1)
     dominant = np.argmax(counts, axis=-1)
+    thresh = max(1, (stride * stride) // 4)
+    occ = total >= thresh
     out = np.zeros((h_new, w_new, c), dtype=np.uint8)
-    occ = total > 0
     rr, cc = np.nonzero(occ)
     out[rr, cc, dominant[rr, cc]] = 255
     return out
@@ -153,7 +163,7 @@ def _periodic_component_ids(type_grid: np.ndarray) -> np.ndarray:
 
 
 def extract_atoms_and_bonds(
-    rve_4ch: np.ndarray, stride: int = 1
+    rve_4ch: np.ndarray, stride: int = DEFAULT_STRIDE
 ) -> Dict[str, Any]:
     """Convert a (512, 512, 4) uint8 RVE array into 2D coarse-grained atoms and bonds."""
     if rve_4ch.ndim != 3 or rve_4ch.shape[2] != 4:
@@ -315,11 +325,11 @@ def write_lammps_input_script(
     script_path: Path,
     data_filename: str = "data.rve",
     output_dat_filename: str = "stress_strain.dat",
-    stride: int = 1,
+    stride: int = DEFAULT_STRIDE,
     vel_seed: int = DEFAULT_VEL_SEED,
     write_trajectory: bool = False,
 ) -> Path:
-    """Write LAMMPS in.compress implementing the 32-step compression protocol up to 0.60."""
+    """Write LAMMPS in.compress implementing the relaxed 32-step compression protocol up to 0.60."""
     script_path = Path(script_path)
     script_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -327,6 +337,9 @@ def write_lammps_input_script(
     r0_orth = PIXEL_SIZE_ANGSTROM * scale
     r0_diag = r0_orth * math.sqrt(2.0)
     cutoff = LJ_CUTOFF_A * scale
+    # Since bead mass scales as stride^2 while harmonic K is constant, T_vib ~ sqrt(m/K) ~ stride
+    dt_ps = TIMESTEP_PS * scale
+    tdamp_ps = TDAMP_PS * scale
 
     pair_lines = []
     for (i, j), (eps, sig) in sorted(LJ_PAIR_PARAMS.items()):
@@ -341,15 +354,17 @@ def write_lammps_input_script(
         bond_lines.append(f"bond_coeff      {t + 4} {k_diag:.6f} {r0_diag:.6f}")
 
     dump_block = (
-        "dump            dtraj all custom 1500 compress.lammpstrj id mol type x y z"
+        "dump            dtraj all custom 100 compress.lammpstrj id mol type x y z"
         if write_trajectory
-        else "# dump          dtraj all custom 1500 compress.lammpstrj id mol type x y z"
+        else "# dump          dtraj all custom 100 compress.lammpstrj id mol type x y z"
     )
 
     script = f"""# ------------------------------------------------------------------------------
 # LAMMPS Input Script: 2D Coarse-Grained Mixed-Dimensional (0D-3D) Compression
-# Protocol: 32-point uniaxial y-compression from engineering strain 0.00 to 0.60
-# Reference: phase1_mixed_dim/ASSUMPTIONS.md
+# Protocol: Zero-stress CG relaxation + 32-point uniaxial y-compression (0 -> 0.60)
+#           with per-step damped CG minimization & baseline subtraction
+#           (matching quasi-static relaxation in Section 4.4 of Buehler 2023)
+# Reference: phase1_mixed_dim/ASSUMPTIONS.md (stride={stride}, a0={r0_orth:.1f} A, Lz=5.0 A)
 # ------------------------------------------------------------------------------
 
 units           metal
@@ -374,58 +389,71 @@ neighbor        {2.0 * scale:.4f} bin
 neigh_modify    delay 0 every 1 check yes
 fix             f2d all enforce2d
 
-# --- Stage 1: Conjugate-gradient energy minimization ---
+# --- Stage 1: Initial zero-stress reference relaxation (CG -> damped anneal -> CG) ---
+# Relaxes initial pixel-grid overlaps & interfacial contacts at fixed RVE porosity
 min_style       cg
-minimize        1.0e-6 1.0e-8 2000 10000
+minimize        1.0e-6 1.0e-8 {MIN_MAXITER_INIT} {MIN_MAXEVAL_INIT}
+
+timestep        {dt_ps:.4f}
+velocity        all create {ANNEAL_START_K:.1f} {int(vel_seed)} dist gaussian mom yes rot no
+velocity        all set NULL NULL 0.0
+fix             fnve all nve
+fix             flang all langevin {ANNEAL_START_K:.1f} {TEMPERATURE_K:.1f} {tdamp_ps:.4f} {int(vel_seed) + 1} zero yes
+run             {EQUIL_STEPS}
+unfix           flang
+unfix           fnve
+
+min_style       cg
+minimize        1.0e-6 1.0e-8 {MIN_MAXITER_INIT} {MIN_MAXEVAL_INIT}
 reset_timestep  0
 
-# --- Stage 2: NVT thermal equilibration at {TEMPERATURE_K:.1f} K ---
-timestep        {TIMESTEP_PS}
-velocity        all create {TEMPERATURE_K:.1f} {int(vel_seed)} dist gaussian mom yes rot no
-velocity        all set NULL NULL 0.0
-fix             fnvt all nvt temp {TEMPERATURE_K:.1f} {TEMPERATURE_K:.1f} {TDAMP_PS}
-
-thermo          200
+thermo          100
 thermo_style    custom step temp pe ke etotal lx ly pxx pyy
 {dump_block}
 
-run             {EQUIL_STEPS}
-
-# --- Stage 3: 32-point uniaxial y-compression (strain 0.00 -> {MAX_COMPRESSIVE_STRAIN:.2f}) ---
+# --- Stage 2: 32-point uniaxial y-compression (strain 0.00 -> {MAX_COMPRESSIVE_STRAIN:.2f}) ---
 variable        ly0_raw equal ly
 variable        ly0 equal ${{ly0_raw}}
 variable        max_strain equal {MAX_COMPRESSIVE_STRAIN:.6f}
 variable        n_inc equal {NUM_COMPRESS_INCREMENTS}
 variable        dy_step equal -${{ly0}}*${{max_strain}}/${{n_inc}}
 
-# Engineering compressive strain and stress (1 bar = 0.1 MPa, pyy > 0 in compression)
+# Engineering compressive strain & baseline-corrected stress (1 bar = 0.1 MPa)
 variable        eps_yy equal (${{ly0}}-ly)/${{ly0}}
-variable        sig_yy_mpa equal pyy*0.1
+variable        sig_raw equal pyy*0.1
 
-fix             favg all ave/time {AVE_EVERY} {AVE_REPEAT} {RELAX_STEPS_PER_INC} v_sig_yy_mpa
+# Record relaxed reference state at eps = 0 and subtract residual baseline s0
+run             0
+variable        s0_raw equal v_sig_raw
+variable        s0 equal ${{s0_raw}}
+variable        sig_corr equal v_sig_raw-${{s0}}
 
-# Write header and reference point k = 0 (strain = 0.00)
-print           "# step_idx strain stress_yy_MPa" file {output_dat_filename} screen no
-run             {RELAX_STEPS_PER_INC}
+print           "# step_idx strain stress_yy_MPa stress_raw_MPa" file {output_dat_filename} screen no
 variable        e0 equal v_eps_yy
-variable        s0 equal f_favg
-print           "0 ${{e0}} ${{s0}}" append {output_dat_filename} screen no
+variable        sc0 equal v_sig_corr
+print           "0 ${{e0}} ${{sc0}} ${{s0}}" append {output_dat_filename} screen no
 
-# 31 incremental compression + relaxation steps (k = 1..31 -> total 32 points)
+# Gentle low-T Langevin damping during incremental deformation ramps
+fix             fnve all nve
+fix             flang all langevin {TEMPERATURE_K:.1f} {TEMPERATURE_K:.1f} {tdamp_ps:.4f} {int(vel_seed) + 2} zero yes
+
+# 31 incremental compression + damped CG minimization steps (k = 1..31 -> 32 points)
 label           loop_compress
 variable        k loop {NUM_COMPRESS_INCREMENTS}
   fix           fdef all deform 1 y delta 0.0 ${{dy_step}} remap x units box
   run           {DEFORM_STEPS_PER_INC}
   unfix         fdef
-  run           {RELAX_STEPS_PER_INC}
+  min_style     cg
+  minimize      1.0e-5 1.0e-7 {MIN_MAXITER_STEP} {MIN_MAXEVAL_STEP}
   variable      ek equal v_eps_yy
-  variable      sk equal f_favg
-  print         "${{k}} ${{ek}} ${{sk}}" append {output_dat_filename} screen no
+  variable      sck equal v_sig_corr
+  variable      srk equal v_sig_raw
+  print         "${{k}} ${{ek}} ${{sck}} ${{srk}}" append {output_dat_filename} screen no
 next            k
 jump            SELF loop_compress
 
-unfix           favg
-unfix           fnvt
+unfix           flang
+unfix           fnve
 unfix           f2d
 print           "Compression protocol complete: 32 points written to {output_dat_filename}"
 """
@@ -477,7 +505,7 @@ def detect_lammps_executable() -> Optional[str]:
 def rve_to_lammps(
     rve_4ch: np.ndarray,
     out_dir: Path,
-    stride: int = 1,
+    stride: int = DEFAULT_STRIDE,
     vel_seed: int = DEFAULT_VEL_SEED,
     run_lammps: bool = False,
     lammps_exe: Optional[str] = None,
@@ -561,7 +589,12 @@ def _parse_args() -> argparse.Namespace:
         default=Path("phase1_mixed_dim/data/lammps_out"),
         help="Output directory for data.rve and in.compress.",
     )
-    parser.add_argument("--stride", type=int, default=1, help="Spatial coarsening stride (default 1).")
+    parser.add_argument(
+        "--stride",
+        type=int,
+        default=DEFAULT_STRIDE,
+        help=f"Spatial coarsening stride (default {DEFAULT_STRIDE} -> 2.0 nm/bead).",
+    )
     parser.add_argument("--vel-seed", type=int, default=DEFAULT_VEL_SEED)
     parser.add_argument(
         "--run-lammps",

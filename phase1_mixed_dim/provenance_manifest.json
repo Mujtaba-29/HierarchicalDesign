@@ -1,7 +1,7 @@
 {
   "schema_version": "1.0.0",
-  "created_utc": "2026-12-09T08:32:14.078749+00:00",
-  "git_commit": "e51401d7b01ea633df2dbb74a90bfa9df4343270",
+  "created_utc": "2026-12-09T10:28:06.028169+00:00",
+  "git_commit": "6d6c74bba04e136ea59f3219074fad398e6f2adb",
   "environment": {
     "platform": "Linux-6.18.65-x86_64-with-glibc2.39",
     "python_version": "3.12.16",
@@ -12,7 +12,7 @@
       "matplotlib": "3.11.2",
       "pillow": "13.0.0"
     },
-    "lammps_executable": null
+    "lammps_executable": "/usr/bin/lmp"
   },
   "parameters": {
     "grid_size_px": 512,
@@ -51,12 +51,16 @@
     "spacer_band_radius_px": 10,
     "lammps_units": "metal",
     "lammps_atom_style": "bond",
+    "lammps_default_stride": 4,
+    "lammps_slab_thickness_A": 5.0,
     "lammps_num_strain_points": 32,
     "lammps_max_compressive_strain": 0.6,
-    "lammps_temperature_K": 300.0,
-    "lammps_timestep_ps": 0.005,
+    "lammps_anneal_start_K": 50.0,
+    "lammps_temperature_K": 10.0,
+    "lammps_base_timestep_ps": 0.005,
+    "lammps_default_timestep_ps": 0.02,
     "lammps_vel_seed": 4928459,
-    "lammps_lj_cutoff_A": 12.5,
+    "lammps_lj_base_cutoff_A": 12.5,
     "lammps_bond_k_orth_eV_A2": {
       "1": 3.5,
       "2": 6.0,
@@ -330,17 +334,17 @@
     "status": "inputs_generated",
     "data_file": "/home/antigravity/Mujtaba-29/HierarchicalDesign/phase1_mixed_dim/data/pilot/lammps_sample_0/data.rve",
     "input_script": "/home/antigravity/Mujtaba-29/HierarchicalDesign/phase1_mixed_dim/data/pilot/lammps_sample_0/in.compress",
-    "n_atoms": 52505,
-    "n_bonds": 177344,
-    "n_molecules": 673,
+    "n_atoms": 4567,
+    "n_bonds": 9975,
+    "n_molecules": 372,
     "atom_counts_by_type": {
-      "1": 52505,
+      "1": 4567,
       "2": 0,
       "3": 0,
       "4": 0
     },
-    "stride": 1,
-    "a0_angstrom": 5.0,
+    "stride": 4,
+    "a0_angstrom": 20.0,
     "box_angstrom": {
       "xlo": 0.0,
       "xhi": 2560.0,
@@ -386,8 +390,8 @@
     ],
     "stress_points_mpa": null,
     "stresses_csv_string": null,
-    "data_rve_sha256": "ad9e00f0418c629e27c41ea2691b991235ff3a3fbdbec13a4799be03ee5ea6dd",
-    "in_compress_sha256": "86884a88fcde7643f4fb8009d88eb55ea6e369b8445f80b260a9ac6ac6a89d71"
+    "data_rve_sha256": "2696c717f56d2d02a0b722ca8e1ce7ba6c531f5a42324702e223ccb272a11215",
+    "in_compress_sha256": "6183f68c79cce148480f89db1e9b37e0fd5802dd17277e47ac3948ba1c6a7430"
   },
   "artifacts": {
     "contact_sheet": "phase1_mixed_dim/pilot_grid.png",

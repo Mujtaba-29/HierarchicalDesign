@@ -142,22 +142,33 @@ def _load_optional_forward_surrogate(
     device: torch.device,
     expected_latent_channels: Optional[int] = None,
     expected_latent_seq_len: Optional[int] = None,
-) -> Optional[Tuple[torch.nn.Module, du.StressScaler, du.LatentScaler]]:
+) -> Optional[Tuple[torch.nn.Module, du.StressScaler, du.LatentScaler, bool]]:
     fwd_ckpt_path = models_dir / "forward_diffusion_best.pt"
     if not fwd_ckpt_path.exists():
         return None
     ckpt = torch.load(fwd_ckpt_path, map_location=device, weights_only=False)
     cfg = ckpt["model_config"]
-    if expected_latent_channels is not None and int(cfg["text_embed_dim"]) != int(expected_latent_channels):
+    use_joint = bool(ckpt.get("use_joint_phi_cond", False))
+    exp_ch = (
+        int(expected_latent_channels) + (du.PHASE_FEATURE_DIM if use_joint else 0)
+        if expected_latent_channels is not None
+        else None
+    )
+    exp_seq = (
+        int(expected_latent_seq_len) + (2 if use_joint else 0)
+        if expected_latent_seq_len is not None
+        else None
+    )
+    if exp_ch is not None and int(cfg["text_embed_dim"]) != exp_ch:
         print(
-            f"[WARN] Skipping stale forward_diffusion_best.pt: latent_channels={cfg['text_embed_dim']} "
-            f"!= expected {expected_latent_channels}."
+            f"[WARN] Skipping stale forward_diffusion_best.pt: cond_channels={cfg['text_embed_dim']} "
+            f"!= expected {exp_ch}."
         )
         return None
-    if expected_latent_seq_len is not None and int(cfg["max_text_len"]) != int(expected_latent_seq_len):
+    if exp_seq is not None and int(cfg["max_text_len"]) != exp_seq:
         print(
-            f"[WARN] Skipping stale forward_diffusion_best.pt: latent_seq_len={cfg['max_text_len']} "
-            f"!= expected {expected_latent_seq_len}."
+            f"[WARN] Skipping stale forward_diffusion_best.pt: cond_seq_len={cfg['max_text_len']} "
+            f"!= expected {exp_seq}."
         )
         return None
     model, _ = du.build_forward_diffusion(
@@ -177,7 +188,7 @@ def _load_optional_forward_surrogate(
     model.eval()
     s_scaler = du.StressScaler.from_dict(ckpt["stress_scaler"])
     z_scaler = du.LatentScaler.from_dict(ckpt["latent_scaler"])
-    return model, s_scaler, z_scaler
+    return model, s_scaler, z_scaler, use_joint
 
 
 def render_inverse_candidates_figure(
@@ -571,22 +582,42 @@ def train_inverse_diffusion(
             z_snapped = torch.cat(z_snap_chunks, dim=0)
             imgs_01 = du.unscale_image(imgs_hat).permute(0, 2, 3, 1).cpu().numpy()
 
-            # Optional fast surrogate screening via Phase 3A forward diffusion
+            # Convert decoded RGBs to 4-ch RVEs via channel-calibrated percolation-preserving decoder
+            decoded_rves = [du.rgb_01_to_rve_4ch(imgs_01[k]) for k in range(n_candidates)]
+            decoded_rgbs = [du.rve_4ch_to_rgb_uint8(arr) for arr in decoded_rves]
+            decoded_phis = [du.phase_fractions_from_rve(arr) for arr in decoded_rves]
+
+            # Optional fast surrogate screening via Phase 3A forward diffusion (DDIM ODE 5-sample mean)
             surrogate_curves = None
             if fwd_surrogate is not None:
-                fwd_model, fwd_s_scaler, fwd_z_scaler = fwd_surrogate
+                fwd_model, fwd_s_scaler, fwd_z_scaler, fwd_use_joint = fwd_surrogate
                 z_snap_flat = z_snapped.reshape(n_candidates, z_ch, z_seq_len)
                 z_snap_norm = fwd_z_scaler.transform(z_snap_flat)
-                out_fwd_norm = fwd_model.sample(z_snap_norm, stop_at_unet_number=1, cond_scale=1.0)
-                surrogate_curves = fwd_s_scaler.inverse_transform(
-                    out_fwd_norm.squeeze(1).detach().cpu().float().numpy()
-                )
+                if fwd_use_joint:
+                    phi_t = torch.from_numpy(np.asarray(decoded_phis, dtype=np.float32)).to(device)
+                    fwd_cond = du.build_forward_cond_tensor(z_snap_norm, phi_t)
+                else:
+                    fwd_cond = z_snap_norm
+                orig_hp_f = fwd_model.imagen.hparams[0]
+                fwd_model.imagen.hparams[0] = orig_hp_f._replace(S_churn=0.0)
+                try:
+                    draws_f = []
+                    for _ in range(5):
+                        out_fwd_norm = fwd_model.sample(fwd_cond, stop_at_unet_number=1, cond_scale=1.0)
+                        draws_f.append(
+                            fwd_s_scaler.inverse_transform(
+                                out_fwd_norm.squeeze(1).detach().cpu().float().numpy()
+                            )
+                        )
+                    surrogate_curves = np.mean(np.stack(draws_f, axis=0), axis=0)
+                finally:
+                    fwd_model.imagen.hparams[0] = orig_hp_f
 
             cand_list: List[Dict[str, Any]] = []
             for k in range(n_candidates):
-                rve_4ch = du.rgb_01_to_rve_4ch(imgs_01[k])
-                quant_rgb = du.rve_4ch_to_rgb_uint8(rve_4ch)
-                phi = du.phase_fractions_from_rve(rve_4ch)
+                rve_4ch = decoded_rves[k]
+                quant_rgb = decoded_rgbs[k]
+                phi = decoded_phis[k]
 
                 stem = f"{tname}_cand{k:02d}"
                 img_rel = f"images/{stem}.png"

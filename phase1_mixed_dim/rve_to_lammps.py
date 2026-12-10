@@ -578,6 +578,74 @@ def rve_to_lammps(
     return result
 
 
+def audit_dataset_consistency(
+    master_csv: Path,
+    dataset_root: Path,
+    stride: int = DEFAULT_STRIDE,
+    max_atom_rel_err: float = 0.08,
+    max_check_rows: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Audit dataset_master.csv rows against current rve_to_lammps topology & v2 protocol.
+
+    Detects stale rows simulated under older pooling (e.g. occ > 0 dilation before f133458)
+    or mismatched stride by comparing recorded `n_atoms` against `extract_atoms_and_bonds`
+    at `stride`, and verifying the v2 zero-baseline header in `stress_strain.dat` if present.
+    """
+    import pandas as pd
+
+    master_csv = Path(master_csv)
+    dataset_root = Path(dataset_root)
+    df = pd.read_csv(master_csv)
+    if max_check_rows is not None:
+        df_iter = df.iloc[:max_check_rows]
+    else:
+        df_iter = df
+
+    mismatched_ids: List[int] = []
+    reasons_by_id: Dict[int, str] = {}
+    checked = 0
+
+    for _, row in df_iter.iterrows():
+        sid = int(row["sample_id"])
+        rec_stride = int(row["lammps_stride"]) if "lammps_stride" in row and not pd.isna(row["lammps_stride"]) else -1
+        rec_atoms = int(row["n_atoms"]) if "n_atoms" in row and not pd.isna(row["n_atoms"]) else -1
+        reasons: List[str] = []
+
+        if rec_stride != -1 and rec_stride != int(stride):
+            reasons.append(f"stride={rec_stride}!={stride}")
+
+        arr_rel = row.get("rve_array", None)
+        if isinstance(arr_rel, str) and arr_rel:
+            arr_path = dataset_root / arr_rel
+            if arr_path.exists():
+                rve_4ch = np.load(arr_path)
+                topo = extract_atoms_and_bonds(rve_4ch, stride=stride)
+                exp_atoms = int(topo["n_atoms"])
+                if rec_atoms > 0:
+                    rel_err = abs(rec_atoms - exp_atoms) / max(float(exp_atoms), 1.0)
+                    if rel_err > max_atom_rel_err:
+                        reasons.append(f"n_atoms={rec_atoms} vs expected={exp_atoms} ({100.0*rel_err:.1f}% diff)")
+                checked += 1
+
+        dat_path = dataset_root / "lammps_runs" / f"sample_{sid:05d}" / "stress_strain.dat"
+        if dat_path.exists():
+            first_line = dat_path.read_text(encoding="utf-8").splitlines()[0].strip()
+            if first_line != "# step_idx strain stress_yy_MPa stress_raw_MPa":
+                reasons.append("v1_stress_strain_dat_header")
+
+        if reasons:
+            mismatched_ids.append(sid)
+            reasons_by_id[sid] = "; ".join(reasons)
+
+    return {
+        "n_total_rows": int(len(df)),
+        "n_checked_arrays": int(checked),
+        "n_mismatched": int(len(mismatched_ids)),
+        "mismatched_sample_ids": mismatched_ids,
+        "sample_reasons": dict(list(reasons_by_id.items())[:20]),
+    }
+
+
 def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Convert a 512x512x4 uint8 RVE .npy array into LAMMPS data.rve and in.compress."

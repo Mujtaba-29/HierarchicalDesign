@@ -393,6 +393,14 @@ class StressScaler:
         u = 0.5 * (norm + 1.0) * (self.u_max - self.u_min) + self.u_min
         return self._inverse_nonlinear(u).astype(np.float32)
 
+    def inverse_transform_torch(self, norm_stresses: torch.Tensor) -> torch.Tensor:
+        """Differentiable PyTorch inverse transform from [-1, 1] back to physical stress (MPa)."""
+        u = 0.5 * (norm_stresses.float() + 1.0) * (float(self.u_max) - float(self.u_min)) + float(self.u_min)
+        if self.mode == "linear":
+            return u
+        u_safe = u.clamp(-14.0, 14.0)
+        return torch.sign(u_safe) * float(self.log_scale) * torch.expm1(torch.abs(u_safe))
+
     def to_dict(self) -> Dict[str, Any]:
         return {
             "mode": self.mode,
@@ -444,24 +452,148 @@ class LatentScaler:
 # ---------------------------------------------------------------------------
 # 3. Mechanical & Image Quality Metrics (SSIM, Phase Conservation, E_c, U_T)
 # ---------------------------------------------------------------------------
-def rgb_01_to_rve_4ch(rgb_01: np.ndarray) -> np.ndarray:
-    """Quantize a [0, 1] RGB image (H, W, 3) to a mutually exclusive (H, W, 4) uint8 RVE.
+PHASE_FEATURE_DIM: int = 6  # [phi_0d, phi_1d, phi_2d, phi_3d, phi_total, phi_1d+phi_2d]
 
-    Uses nearest Euclidean RGB prototype in {Void, Red=0D, Green=1D, Blue=2D, Yellow=3D}
-    matching phase1_mixed_dim/ASSUMPTIONS.md so reconstructed or de novo images can be
-    fed directly into phase1_mixed_dim/rve_to_lammps.py.
+
+def decompose_rgb_to_soft_phases(rgb_01: np.ndarray) -> np.ndarray:
+    """Orthogonally decompose a [0, 1] RGB image (H, W, 3) into 4 soft phase scores (H, W, 4).
+
+    Subtracts achromatic gray bleed `w = min(R, G, B)`, then separates Yellow (3D = min(r', g'))
+    from pure Red (0D), pure Green (1D), and pure Blue (2D). Exact on all 5 bijective prototypes
+    and unbiased under VQ-VAE decoder smoothing.
     """
-    rgb = np.asarray(rgb_01, dtype=np.float32)
+    rgb = np.clip(np.asarray(rgb_01, dtype=np.float32), 0.0, 1.0)
     if rgb.ndim != 3 or rgb.shape[2] != 3:
         raise ValueError(f"Expected (H, W, 3) RGB image, got {rgb.shape}")
-    # Distance to 5 prototypes -> shape (H, W, 5)
-    diff = rgb[:, :, None, :] - RGB_PROTOTYPES_01[None, None, :, :]
-    dist2 = np.sum(diff * diff, axis=-1)
-    cls_idx = np.argmin(dist2, axis=-1)  # 0=void, 1..4=channels 0..3
-    rve = np.zeros((rgb.shape[0], rgb.shape[1], 4), dtype=np.uint8)
+    r, g, b = rgb[:, :, 0], rgb[:, :, 1], rgb[:, :, 2]
+    w = np.minimum(np.minimum(r, g), b)
+    rp, gp, bp = r - w, g - w, b - w
+    s_3d = np.minimum(rp, gp)
+    s_0d = rp - s_3d
+    s_1d = gp - s_3d
+    s_2d = bp
+    return np.stack([s_0d, s_1d, s_2d, s_3d], axis=-1)
+
+
+def _periodic_binary_closing(mask: np.ndarray, pad: int = 4) -> np.ndarray:
+    """Apply 3x3 8-connected binary closing with periodic wrap padding."""
+    from scipy.ndimage import binary_closing
+
+    if not np.any(mask):
+        return mask
+    m_pad = np.pad(mask, pad, mode="wrap")
+    out = binary_closing(m_pad, structure=np.ones((3, 3), dtype=bool))
+    return out[pad:-pad, pad:-pad]
+
+
+def rgb_01_to_rve_4ch(
+    rgb_01: np.ndarray,
+    channel_thresholds: Tuple[float, float, float, float] = (0.35, 0.25, 0.25, 0.35),
+    min_thresholds: Tuple[float, float, float, float] = (0.12, 0.08, 0.08, 0.14),
+    presence_peak_min: Tuple[float, float, float, float] = (0.18, 0.14, 0.14, 0.20),
+    preserve_percolation: bool = True,
+    target_phi: Optional[Sequence[float]] = None,
+) -> np.ndarray:
+    """Convert a [0, 1] RGB image (H, W, 3) to a mutually exclusive (H, W, 4) uint8 RVE.
+
+    - On crisp Phase 1 RGB PNGs, performs exact lossless inversion matching ASSUMPTIONS.md.
+    - On soft VQ-VAE / inverse-diffusion decoded RGBs, replaces hard 0.50 Euclidean snapping
+      with channel-calibrated, mass-conserving quantile thresholding + local 1-px periodic
+      filament healing for thin 1D CNTs (ch 1) and 2D graphene sheets (ch 2), preventing
+      phi_2d collapse and preserving connected load-bearing networks for LAMMPS.
+    """
+    scores = decompose_rgb_to_soft_phases(rgb_01)  # (H, W, 4)
+    h, w, _ = scores.shape
+    max_s = scores.max(axis=-1)
+    is_soft = float(np.mean((max_s > 0.05) & (max_s < 0.95))) > 0.005
+
+    if not is_soft:
+        best_ch = np.argmax(scores, axis=-1)
+        rve = np.zeros((h, w, 4), dtype=np.uint8)
+        for ch in range(4):
+            rve[(max_s >= 0.5) & (best_ch == ch), ch] = 255
+        return rve
+
+    cand_masks = np.zeros((h, w, 4), dtype=bool)
     for ch in range(4):
-        rve[cls_idx == (ch + 1), ch] = 255
+        sc = scores[:, :, ch]
+        soft_mass = float(sc.mean())
+        if soft_mass < 0.0015:
+            continue
+        p995 = float(np.quantile(sc, 0.995))
+        if p995 < float(presence_peak_min[ch]):
+            continue
+
+        if target_phi is not None:
+            desired_phi = float(np.clip(target_phi[ch], 0.0, 0.65))
+        else:
+            # Peak-attenuation compensation preserves thin 1D/2D filament width under VQ-VAE blur
+            atten_comp = 1.0 / max(min(p995, 1.0), 0.55) if ch in (1, 2) else 1.0
+            desired_phi = min(soft_mass * atten_comp, 0.60)
+
+        t_base = float(channel_thresholds[ch])
+        t_min = float(min_thresholds[ch])
+        if desired_phi > 1e-4:
+            q_thresh = float(np.quantile(sc, max(0.0, 1.0 - desired_phi)))
+            t_eff = float(np.clip(q_thresh, t_min, 0.65))
+        else:
+            t_eff = t_base
+
+        m = sc >= t_eff
+        if preserve_percolation and ch in (1, 2) and np.any(m):
+            # Heal 1-px VQ-VAE breaks along thin 1D/2D filaments only where soft support >= 70% t_eff
+            closed = _periodic_binary_closing(m)
+            m = m | (closed & (sc >= 0.70 * t_eff))
+        cand_masks[:, :, ch] = m
+
+    # Enforce strict mutual exclusivity via highest soft score among active channels
+    masked_scores = np.where(cand_masks, scores + 1e-6, -1.0)
+    best_ch = np.argmax(masked_scores, axis=-1)
+    has_any = np.any(cand_masks, axis=-1)
+
+    rve = np.zeros((h, w, 4), dtype=np.uint8)
+    for ch in range(4):
+        rve[has_any & (best_ch == ch), ch] = 255
     return rve
+
+
+def build_forward_cond_tensor(
+    z_norm: torch.Tensor,
+    phi_4d: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Build joint conditioning tensor (B, C+6, L+2) for Phase 3A Forward Diffusion.
+
+    Combines:
+      1. Spatial VQ-VAE latents `z_norm` of shape (B, C, L) (e.g., (B, 64, 256))
+      2. Explicit 6D physical phase channels `[phi_0d, phi_1d, phi_2d, phi_3d, phi_total, phi_1d+phi_2d]`
+         mapped into [-1, 1] and broadcast across all L tokens -> (B, C+6, L)
+      3. Two global channel-wise pooled latent summary tokens (`mean`, `std` across L)
+         concatenated with the 6D phase channels -> (B, C+6, L+2) (e.g., (B, 70, 258)).
+    """
+    bsz, _, seq_len = z_norm.shape
+    device = z_norm.device
+    dtype = z_norm.dtype
+
+    if phi_4d is None:
+        phi_4d = torch.zeros((bsz, 4), device=device, dtype=dtype)
+    else:
+        phi_4d = phi_4d.to(device=device, dtype=dtype)
+
+    phi_total = phi_4d.sum(dim=-1, keepdim=True)
+    phi_backbone = phi_4d[:, 1:2] + phi_4d[:, 2:3]
+    phi_6d = torch.cat([phi_4d, phi_total, phi_backbone], dim=-1)  # (B, 6)
+    phi_norm = (phi_6d / 0.25 - 1.0).clamp(-1.0, 2.0)
+
+    phi_spatial = phi_norm.unsqueeze(-1).expand(bsz, PHASE_FEATURE_DIM, seq_len)
+    spatial_tokens = torch.cat([z_norm, phi_spatial], dim=1)  # (B, C+6, L)
+
+    z_mean = z_norm.mean(dim=-1, keepdim=True)
+    z_std = z_norm.std(dim=-1, keepdim=True, unbiased=False)
+    phi_tok = phi_norm.unsqueeze(-1)
+    tok_mean = torch.cat([z_mean, phi_tok], dim=1)
+    tok_std = torch.cat([z_std, phi_tok], dim=1)
+
+    return torch.cat([spatial_tokens, tok_mean, tok_std], dim=-1)  # (B, C+6, L+2)
 
 
 def rve_4ch_to_rgb_uint8(rve_4ch: np.ndarray) -> np.ndarray:

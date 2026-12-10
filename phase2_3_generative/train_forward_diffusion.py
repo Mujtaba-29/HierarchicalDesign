@@ -40,39 +40,182 @@ if str(SCRIPT_DIR) not in sys.path:
 import dataset_utils as du
 
 
+from random import random as _py_random
+import torch.nn.functional as F
+from einops import reduce as _einops_reduce
+
+
+def _encode_forward_text_embeds(model: torch.nn.Module, x_cond: torch.Tensor) -> torch.Tensor:
+    """Run HierarchicalDesignDiffusion_PredictStressStrain's conditioning encoder (permute + Fourier PE)."""
+    x = torch.permute(x_cond, (0, 2, 1))
+    if model.pos_emb:
+        pos_matrix_i_ = model.pos_matrix_i.repeat(x.shape[0], 1, 1).to(device=x.device)
+        pos_emb_x = torch.squeeze(model.pos_emb_x(pos_matrix_i_), 1)
+        x = torch.cat((x, pos_emb_x), 2)
+    if model.pos_emb_fourier:
+        pos_fourier_xy = model.p_enc_1d(x)
+        if model.pos_emb_fourier_add:
+            x = x + pos_fourier_xy
+        else:
+            x = torch.cat((x, pos_fourier_xy), 2)
+    return x
+
+
+def _signed_log1p_torch(x: torch.Tensor, scale: float = 100.0) -> torch.Tensor:
+    return torch.sign(x) * torch.log1p(torch.abs(x) / scale)
+
+
+def _compute_forward_physics_loss(
+    model: torch.nn.Module,
+    x_cond: torch.Tensor,
+    s_target: torch.Tensor,
+    stress_scaler: du.StressScaler,
+    strain_grid_t: torch.Tensor,
+    aux_elastic_pts_weight: float = 0.50,
+    aux_modulus_weight: float = 0.35,
+    aux_toughness_weight: float = 0.25,
+) -> Tuple[torch.Tensor, Dict[str, float]]:
+    """Compute Karras EDM denoising loss + noise-weighted auxiliary elastic slope (E_c) & toughness (U_T) loss on x0_hat.
+
+    Mirrors ElucidatedImagen.forward() on unet_number=1 without mutating upstream Diffusion.py,
+    yielding exact EDM loss plus differentiable physical supervision on denoised curves x0_hat.
+    """
+    imagen = model.imagen
+    unet = imagen.get_unet(1)
+    hp = imagen.hparams[0]
+    bsz = s_target.shape[0]
+
+    text_embeds = _encode_forward_text_embeds(model, x_cond)
+    text_masks = torch.any(text_embeds != 0.0, dim=-1)
+
+    sigmas = imagen.noise_distribution(hp.P_mean, hp.P_std, bsz).to(s_target.device)
+    padded_sigmas = imagen.right_pad_dims_to_datatype(sigmas)
+    noise = torch.randn_like(s_target.float())
+    noised_images = s_target.float() + padded_sigmas * noise
+
+    unet_kwargs: Dict[str, Any] = dict(
+        sigma_data=hp.sigma_data,
+        text_embeds=text_embeds,
+        text_mask=text_masks,
+        cond_images=None,
+        lowres_noise_times=None,
+        lowres_cond_img=None,
+        cond_drop_prob=imagen.cond_drop_prob,
+    )
+
+    if getattr(unet, "self_cond", False) and model.training and _py_random() < 0.5:
+        with torch.no_grad():
+            pred_x0_sc = imagen.preconditioned_network_forward(
+                unet.forward, noised_images, sigmas, **unet_kwargs
+            ).detach()
+        unet_kwargs = {**unet_kwargs, "self_cond": pred_x0_sc}
+
+    denoised_x0 = imagen.preconditioned_network_forward(
+        unet.forward, noised_images, sigmas, **unet_kwargs
+    )  # (B, 1, 32)
+
+    # 1. Primary Karras EDM weighted MSE loss
+    per_elem_mse = F.mse_loss(denoised_x0, s_target.float(), reduction="none")
+    per_sample_mse = _einops_reduce(per_elem_mse, "b ... -> b", "mean")
+    edm_loss = (per_sample_mse * imagen.loss_weight(hp.sigma_data, sigmas)).mean()
+
+    # Low/mid-noise reliability weight w(sigma) in (0, 1] so huge noise steps do not destabilize physics terms
+    sigma_data_sq = float(hp.sigma_data) ** 2
+    phys_w = sigma_data_sq / (sigmas.float().pow(2) + sigma_data_sq)  # (B,)
+
+    # 2. Auxiliary normalized elastic-regime curve MSE (points 0..6, eps in [0.00, 0.12])
+    elastic_mse = F.mse_loss(denoised_x0[:, :, :7], s_target.float()[:, :, :7], reduction="none").mean(dim=(1, 2))
+    loss_elastic_pts = (elastic_mse * phys_w).mean()
+
+    # 3. Differentiable physical Young's modulus E_c & Toughness U_T on denoised x0_hat
+    pred_mpa = stress_scaler.inverse_transform_torch(denoised_x0.squeeze(1).clamp(-1.25, 1.25))  # (B, 32)
+    true_mpa = stress_scaler.inverse_transform_torch(s_target.squeeze(1))                        # (B, 32)
+
+    pred_corr = pred_mpa - pred_mpa[:, :1]
+    true_corr = true_mpa - true_mpa[:, :1]
+
+    # Zero-intercept elastic slope on eps <= 0.10 (first 6 points: k=0..5)
+    e_sub = strain_grid_t[:6]  # (6,)
+    e_denom = torch.dot(e_sub, e_sub).clamp_min(1e-8)
+    e_hat = (pred_corr[:, :6] * e_sub.unsqueeze(0)).sum(dim=-1) / e_denom
+    e_true = (true_corr[:, :6] * e_sub.unsqueeze(0)).sum(dim=-1) / e_denom
+
+    loss_e_vec = F.smooth_l1_loss(
+        _signed_log1p_torch(e_hat, scale=100.0),
+        _signed_log1p_torch(e_true, scale=100.0),
+        reduction="none",
+    )
+    loss_e = (loss_e_vec * phys_w).mean()
+
+    # Differentiable trapezoid integral for compressive toughness U_T
+    u_hat = torch.trapezoid(F.relu(pred_corr), strain_grid_t, dim=-1)
+    u_true = torch.trapezoid(F.relu(true_corr), strain_grid_t, dim=-1)
+    loss_u_vec = F.smooth_l1_loss(
+        _signed_log1p_torch(u_hat, scale=100.0),
+        _signed_log1p_torch(u_true, scale=100.0),
+        reduction="none",
+    )
+    loss_u = (loss_u_vec * phys_w).mean()
+
+    total_loss = (
+        edm_loss
+        + aux_elastic_pts_weight * loss_elastic_pts
+        + aux_modulus_weight * loss_e
+        + aux_toughness_weight * loss_u
+    )
+    parts = {
+        "edm": float(edm_loss.item()),
+        "aux_e": float(loss_e.item()),
+        "aux_u": float(loss_u.item()),
+    }
+    return total_loss, parts
+
+
 def _sample_forward_predictions(
     model: torch.nn.Module,
-    latents_norm: torch.Tensor,
+    cond_tensors: torch.Tensor,
     stress_scaler: du.StressScaler,
     device: torch.device,
     batch_size: int = 32,
-    n_ensemble: int = 3,
+    n_ensemble: int = 5,
     cond_scale: float = 1.0,
+    ddim_ode: bool = True,
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """Sample 32-point stress curves for all conditioning latents with ensemble averaging.
+    """Sample 32-point stress curves using deterministic DDIM/EDM 2nd-order ODE ensemble averaging.
+
+    Setting `ddim_ode=True` zeroes `S_churn` in ElucidatedImagen during evaluation so each of the
+    `n_ensemble` draws integrates the clean deterministic Karras ODE (eliminating stochastic churn
+    noise on the initial elastic slope) and averages across ensemble seeds.
 
     Returns (mean_stresses_mpa, std_stresses_mpa), each of shape (N, 32).
     """
     model.eval()
-    n = latents_norm.shape[0]
+    n = cond_tensors.shape[0]
     draws: List[np.ndarray] = []
 
-    with torch.no_grad():
-        for draw_idx in range(max(n_ensemble, 1)):
-            preds_batches: List[np.ndarray] = []
-            for start in range(0, n, batch_size):
-                end = min(start + batch_size, n)
-                x_cond = latents_norm[start:end].to(device)
-                out_norm = model.sample(
-                    x_cond,
-                    stop_at_unet_number=1,
-                    cond_scale=cond_scale,
-                )
-                # out_norm shape: (B, 1, 32) -> (B, 32)
-                out_np = out_norm.squeeze(1).detach().cpu().float().numpy()
-                out_mpa = stress_scaler.inverse_transform(out_np)
-                preds_batches.append(out_mpa)
-            draws.append(np.concatenate(preds_batches, axis=0))
+    orig_hp = model.imagen.hparams[0]
+    if ddim_ode:
+        model.imagen.hparams[0] = orig_hp._replace(S_churn=0.0)
+
+    try:
+        with torch.no_grad():
+            for _ in range(max(n_ensemble, 1)):
+                preds_batches: List[np.ndarray] = []
+                for start in range(0, n, batch_size):
+                    end = min(start + batch_size, n)
+                    x_cond = cond_tensors[start:end].to(device)
+                    out_norm = model.sample(
+                        x_cond,
+                        stop_at_unet_number=1,
+                        cond_scale=cond_scale,
+                    )
+                    # out_norm shape: (B, 1, 32) -> (B, 32)
+                    out_np = out_norm.squeeze(1).detach().cpu().float().numpy()
+                    out_mpa = stress_scaler.inverse_transform(out_np)
+                    preds_batches.append(out_mpa)
+                draws.append(np.concatenate(preds_batches, axis=0))
+    finally:
+        model.imagen.hparams[0] = orig_hp
 
     stack = np.stack(draws, axis=0)  # (n_ensemble, N, 32)
     mean_mpa = stack.mean(axis=0)
@@ -184,8 +327,8 @@ def render_forward_parity_figure(
     ax_c.legend(fontsize=7.3, frameon=True, facecolor="white", framealpha=0.9, loc="upper left")
 
     fig.suptitle(
-        f"Phase 3A Forward Diffusion Property Predictor — Held-Out Test Set (N={len(pred_df)})",
-        fontsize=12.5, fontweight="bold", color="#111111", y=0.99,
+        f"Phase 3A Forward Diffusion Property Predictor — Held-Out Test Set (N={len(pred_df)}, {metrics['n_ensemble']}-Sample DDIM Ensemble)",
+        fontsize=12.0, fontweight="bold", color="#111111", y=0.99,
     )
     fig.tight_layout(rect=[0.0, 0.0, 1.0, 0.94])
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -206,13 +349,17 @@ def train_forward_diffusion(
     unet_dim: int = 128,
     stress_norm_mode: str = "signed_log1p",
     stress_log_scale: float = 100.0,
-    n_ensemble: int = 3,
+    n_ensemble: int = 5,
+    aux_elastic_pts_weight: float = 0.50,
+    aux_modulus_weight: float = 0.35,
+    aux_toughness_weight: float = 0.25,
+    ddim_ode: bool = True,
     seed: int = 42,
     use_amp: bool = True,
     resume: bool = True,
     device: Optional[torch.device] = None,
 ) -> Dict[str, Any]:
-    """Train Phase 3A forward diffusion model and evaluate parity on unseen held-out test set."""
+    """Train Phase 3A forward diffusion model with joint latent+phase conditioning & physics-auxiliary loss."""
     du.seed_everything(seed)
     device = device or du.get_device()
     amp_enabled, amp_dtype, use_scaler = du.get_amp_config(device, use_amp=use_amp)
@@ -251,16 +398,22 @@ def train_forward_diffusion(
     z_seq_len = z_h * z_w
     z_flat_all = z_all.reshape(n_total, z_ch, z_seq_len)  # (N, C, H*W), e.g. (2000, 64, 256)
     stresses_all = du.parse_stress_column(df["stresses"])  # (N, 32)
+    phi_4d_all = torch.from_numpy(
+        df[["phi_0d", "phi_1d", "phi_2d", "phi_3d"]].to_numpy(dtype=np.float32)
+    )  # (N, 4)
 
     # Fit scalers STRICTLY on train split (zero leakage!)
     latent_scaler = du.LatentScaler().fit(z_flat_all[train_idx])
     stress_scaler = du.StressScaler(mode=stress_norm_mode, log_scale=stress_log_scale).fit(stresses_all[train_idx])
 
     z_norm_all = latent_scaler.transform(z_flat_all)
+    # Joint conditioning: (N, C+6, H*W+2) combining VQ-VAE latents + explicit 4D/6D phase fractions + global pooled mean/std
+    cond_all = du.build_forward_cond_tensor(z_norm_all, phi_4d_all)  # (N, 70, 258)
+    cond_ch, cond_seq_len = int(cond_all.shape[1]), int(cond_all.shape[2])
     s_norm_all = torch.from_numpy(stress_scaler.transform(stresses_all))
 
-    train_ds = du.LatentStressDataset(z_norm_all[train_idx], s_norm_all[train_idx], split_data["train_ids"])
-    val_ds = du.LatentStressDataset(z_norm_all[val_idx], s_norm_all[val_idx], split_data["val_ids"])
+    train_ds = du.LatentStressDataset(cond_all[train_idx], s_norm_all[train_idx], split_data["train_ids"])
+    val_ds = du.LatentStressDataset(cond_all[val_idx], s_norm_all[val_idx], split_data["val_ids"])
 
     train_loader = DataLoader(train_ds, batch_size=batch_size, shuffle=True, drop_last=False)
     val_loader = DataLoader(val_ds, batch_size=batch_size, shuffle=False)
@@ -272,8 +425,8 @@ def train_forward_diffusion(
         dim=unet_dim,
         pred_dim=1,
         max_length=du.NUM_STRAIN_POINTS,
-        latent_seq_len=z_seq_len,
-        latent_channels=z_ch,
+        latent_seq_len=cond_seq_len,
+        latent_channels=cond_ch,
     )
     du.count_parameters(model)
 
@@ -283,8 +436,8 @@ def train_forward_diffusion(
         dim=unet_dim,
         pred_dim=1,
         max_length=du.NUM_STRAIN_POINTS,
-        latent_seq_len=z_seq_len,
-        latent_channels=z_ch,
+        latent_seq_len=cond_seq_len,
+        latent_channels=cond_ch,
     )
     ema = du.ModelEMA(model, ema_shadow, beta=0.995, update_after_step=50)
     # Cache trainable parameter list before ElucidatedImagen.get_unet() swaps ModuleList -> list
@@ -292,6 +445,7 @@ def train_forward_diffusion(
     optimizer = torch.optim.AdamW(trainable_params, lr=lr, weight_decay=weight_decay)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(epochs, 1), eta_min=lr * 0.05)
     scaler = torch.amp.GradScaler(device.type, enabled=use_scaler)
+    strain_grid_t = torch.from_numpy(du.STRAIN_GRID).to(device=device, dtype=torch.float32)
 
     best_ckpt_path = models_dir / "forward_diffusion_best.pt"
     last_ckpt_path = models_dir / "forward_diffusion_last.pt"
@@ -304,7 +458,7 @@ def train_forward_diffusion(
     if resume and last_ckpt_path.exists():
         ckpt = torch.load(last_ckpt_path, map_location=device, weights_only=False)
         ok, reason = du.is_state_dict_compatible(ckpt.get("model_state_dict", {}), model.state_dict())
-        if ok:
+        if ok and bool(ckpt.get("use_joint_phi_cond", False)):
             model.load_state_dict(ckpt["model_state_dict"])
             ema.load_state_dict(ckpt["ema_state_dict"])
             optimizer.load_state_dict(ckpt["optimizer_state_dict"])
@@ -323,24 +477,37 @@ def train_forward_diffusion(
 
     print(
         f"[Phase 3A Forward Diffusion] device={device}, amp={amp_enabled} ({amp_dtype}), "
-        f"latent=({z_ch}, {z_h}, {z_w}) -> seq=({z_ch}, {z_seq_len}), "
-        f"train={len(train_idx)}, val={len(val_idx)}, test={len(test_idx)}, "
-        f"z_scale={latent_scaler.scale:.4f}, stress_mode={stress_norm_mode}"
+        f"latent=({z_ch}, {z_h}, {z_w}) -> joint_cond=({cond_ch}, {cond_seq_len}), "
+        f"aux_weights=(pts={aux_elastic_pts_weight}, E={aux_modulus_weight}, U={aux_toughness_weight}), "
+        f"ddim_ode={ddim_ode} (n_ensemble={n_ensemble}), "
+        f"train={len(train_idx)}, val={len(val_idx)}, test={len(test_idx)}"
     )
 
     for epoch in range(start_epoch, epochs):
         t0 = time.perf_counter()
         model.train()
         tr_loss_sum = 0.0
+        tr_edm_sum = 0.0
+        tr_e_sum = 0.0
+        tr_u_sum = 0.0
         n_batches = 0
 
-        for z_batch, s_batch, _ in train_loader:
-            z_batch = z_batch.to(device, non_blocking=True)                # (B, C, H*W)
-            s_target = s_batch.unsqueeze(1).to(device, non_blocking=True)  # (B, 1, 32)
+        for cond_batch, s_batch, _ in train_loader:
+            cond_batch = cond_batch.to(device, non_blocking=True)            # (B, C+6, H*W+2)
+            s_target = s_batch.unsqueeze(1).to(device, non_blocking=True)    # (B, 1, 32)
 
             optimizer.zero_grad(set_to_none=True)
             with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp_enabled):
-                loss = model(z_batch, s_target, unet_number=1)
+                loss, parts = _compute_forward_physics_loss(
+                    model=model,
+                    x_cond=cond_batch,
+                    s_target=s_target,
+                    stress_scaler=stress_scaler,
+                    strain_grid_t=strain_grid_t,
+                    aux_elastic_pts_weight=aux_elastic_pts_weight,
+                    aux_modulus_weight=aux_modulus_weight,
+                    aux_toughness_weight=aux_toughness_weight,
+                )
 
             if use_scaler:
                 scaler.scale(loss).backward()
@@ -355,23 +522,38 @@ def train_forward_diffusion(
 
             ema.update()
             tr_loss_sum += float(loss.item())
+            tr_edm_sum += parts["edm"]
+            tr_e_sum += parts["aux_e"]
+            tr_u_sum += parts["aux_u"]
             n_batches += 1
 
         scheduler.step()
         tr_loss = tr_loss_sum / max(n_batches, 1)
+        tr_edm = tr_edm_sum / max(n_batches, 1)
+        tr_e = tr_e_sum / max(n_batches, 1)
+        tr_u = tr_u_sum / max(n_batches, 1)
 
-        # Validation diffusion loss using EMA model
+        # Validation physics-augmented loss using EMA model
         ema.ema_model.eval()
         val_loss_sum = 0.0
         val_n = 0
         with torch.no_grad():
-            for z_batch, s_batch, _ in val_loader:
-                z_batch = z_batch.to(device, non_blocking=True)
+            for cond_batch, s_batch, _ in val_loader:
+                cond_batch = cond_batch.to(device, non_blocking=True)
                 s_target = s_batch.unsqueeze(1).to(device, non_blocking=True)
                 with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp_enabled):
-                    vloss = ema.ema_model(z_batch, s_target, unet_number=1)
-                val_loss_sum += float(vloss.item()) * z_batch.shape[0]
-                val_n += z_batch.shape[0]
+                    vloss, _ = _compute_forward_physics_loss(
+                        model=ema.ema_model,
+                        x_cond=cond_batch,
+                        s_target=s_target,
+                        stress_scaler=stress_scaler,
+                        strain_grid_t=strain_grid_t,
+                        aux_elastic_pts_weight=aux_elastic_pts_weight,
+                        aux_modulus_weight=aux_modulus_weight,
+                        aux_toughness_weight=aux_toughness_weight,
+                    )
+                val_loss_sum += float(vloss.item()) * cond_batch.shape[0]
+                val_n += cond_batch.shape[0]
 
         val_loss = val_loss_sum / max(val_n, 1)
         elapsed = time.perf_counter() - t0
@@ -380,6 +562,9 @@ def train_forward_diffusion(
                 "epoch": epoch + 1,
                 "lr": float(optimizer.param_groups[0]["lr"]),
                 "train_loss": round(tr_loss, 6),
+                "train_edm": round(tr_edm, 6),
+                "train_aux_e": round(tr_e, 6),
+                "train_aux_u": round(tr_u, 6),
                 "val_loss": round(val_loss, 6),
                 "epoch_sec": round(elapsed, 2),
             }
@@ -395,6 +580,9 @@ def train_forward_diffusion(
                     "best_val_loss": best_val_loss,
                     "model_config": model_cfg,
                     "latent_shape": [int(z_ch), int(z_h), int(z_w)],
+                    "use_joint_phi_cond": True,
+                    "cond_channels": cond_ch,
+                    "cond_seq_len": cond_seq_len,
                     "stress_scaler": stress_scaler.to_dict(),
                     "latent_scaler": latent_scaler.to_dict(),
                     "vqvae_ckpt": str(vqvae_ckpt),
@@ -412,6 +600,9 @@ def train_forward_diffusion(
                     "best_val_loss": best_val_loss,
                     "model_config": model_cfg,
                     "latent_shape": [int(z_ch), int(z_h), int(z_w)],
+                    "use_joint_phi_cond": True,
+                    "cond_channels": cond_ch,
+                    "cond_seq_len": cond_seq_len,
                     "stress_scaler": stress_scaler.to_dict(),
                     "latent_scaler": latent_scaler.to_dict(),
                     "model_state_dict": model.state_dict(),
@@ -425,11 +616,11 @@ def train_forward_diffusion(
         if (epoch + 1) % 10 == 0 or epoch == start_epoch or improved or (epoch + 1) == epochs:
             tag = " *BEST*" if improved else ""
             print(
-                f"Epoch {epoch + 1:03d}/{epochs:03d} | tr_loss={tr_loss:.6f} | "
-                f"val_loss={val_loss:.6f} | {elapsed:.1f}s{tag}"
+                f"Epoch {epoch + 1:03d}/{epochs:03d} | tr={tr_loss:.5f} (edm={tr_edm:.5f}, E={tr_e:.4f}, U={tr_u:.4f}) | "
+                f"val={val_loss:.5f} | {elapsed:.1f}s{tag}"
             )
 
-    # 3. Evaluate Best EMA Checkpoint on Unseen Held-Out Test Set
+    # 3. Evaluate Best EMA Checkpoint on Unseen Held-Out Test Set (5-sample DDIM/EDM ODE ensemble)
     best_ckpt = torch.load(best_ckpt_path, map_location=device, weights_only=False)
     eval_model, _ = du.build_forward_diffusion(
         device=device,
@@ -447,12 +638,13 @@ def train_forward_diffusion(
     true_curves = stresses_all[test_idx]  # (N_test, 32)
     pred_curves, std_curves = _sample_forward_predictions(
         model=eval_model,
-        latents_norm=z_norm_all[test_idx],
+        cond_tensors=cond_all[test_idx],
         stress_scaler=stress_scaler,
         device=device,
         batch_size=batch_size,
         n_ensemble=n_ensemble,
         cond_scale=1.0,
+        ddim_ode=ddim_ode,
     )
 
     pred_rows: List[Dict[str, Any]] = []
@@ -506,6 +698,8 @@ def train_forward_diffusion(
     test_metrics: Dict[str, Any] = {
         "n_test": int(len(df_test)),
         "n_ensemble": int(n_ensemble),
+        "ddim_ode": bool(ddim_ode),
+        "use_joint_phi_cond": True,
         "full_curve_r2": round(du.safe_r2(true_curves, pred_curves), 5),
         "per_curve_median_r2": round(float(np.nanmedian(per_curve_r2_list)), 5),
         "full_curve_rmse_MPa": round(float(np.sqrt(np.mean((true_curves - pred_curves) ** 2))), 4),
@@ -559,7 +753,7 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--timesteps", type=int, default=96)
     parser.add_argument("--unet-dim", type=int, default=128)
     parser.add_argument("--stress-norm", type=str, choices=("signed_log1p", "linear"), default="signed_log1p")
-    parser.add_argument("--n-ensemble", type=int, default=3)
+    parser.add_argument("--n-ensemble", type=int, default=5)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--no-amp", action="store_true")
     parser.add_argument("--no-resume", action="store_true")

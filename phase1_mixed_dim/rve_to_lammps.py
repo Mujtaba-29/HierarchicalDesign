@@ -625,7 +625,18 @@ def audit_dataset_consistency(
                     rel_err = abs(rec_atoms - exp_atoms) / max(float(exp_atoms), 1.0)
                     if rel_err > max_atom_rel_err:
                         reasons.append(f"n_atoms={rec_atoms} vs expected={exp_atoms} ({100.0*rel_err:.1f}% diff)")
+                elif "n_atoms" in row:
+                    reasons.append(f"unverified_n_atoms={rec_atoms} (expected={exp_atoms})")
                 checked += 1
+
+        # Catch pre-f133458 occ>0 dilation outliers on pure_0d / pure_1d even if n_atoms was missing
+        regime = str(row.get("regime", ""))
+        e_val = float(row["youngs_modulus"]) if "youngs_modulus" in row and not pd.isna(row["youngs_modulus"]) else 0.0
+        phi_tot = float(row["phi_total"]) if "phi_total" in row and not pd.isna(row["phi_total"]) else 0.0
+        if regime == "pure_0d" and phi_tot < 0.38 and e_val > 1500.0:
+            reasons.append(f"anomalous_pure_0d_E={e_val:.1f}MPa_at_phi={phi_tot:.3f}")
+        elif regime == "pure_1d" and phi_tot < 0.25 and e_val > 1000.0:
+            reasons.append(f"anomalous_pure_1d_E={e_val:.1f}MPa_at_phi={phi_tot:.3f}")
 
         dat_path = dataset_root / "lammps_runs" / f"sample_{sid:05d}" / "stress_strain.dat"
         if dat_path.exists():

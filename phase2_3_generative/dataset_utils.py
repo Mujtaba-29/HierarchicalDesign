@@ -456,22 +456,24 @@ PHASE_FEATURE_DIM: int = 6  # [phi_0d, phi_1d, phi_2d, phi_3d, phi_total, phi_1d
 
 
 def decompose_rgb_to_soft_phases(rgb_01: np.ndarray) -> np.ndarray:
-    """Orthogonally decompose a [0, 1] RGB image (H, W, 3) into 4 soft phase scores (H, W, 4).
+    """Decompose a [0, 1] RGB image (H, W, 3) into 4 channel-excess phase scores (H, W, 4).
 
-    Subtracts achromatic gray bleed `w = min(R, G, B)`, then separates Yellow (3D = min(r', g'))
-    from pure Red (0D), pure Green (1D), and pure Blue (2D). Exact on all 5 bijective prototypes
-    and unbiased under VQ-VAE decoder smoothing.
+    Matches the exact Phase 1 bijective RGB palette (Void=(0,0,0), 0D=Red(1,0,0),
+    1D=Green(0,1,0), 2D=Blue(0,0,1), 3D=Yellow(1,1,0)) via channel-excess formulas so
+    achromatic gray/white background bleed produces identically 0.0:
+      - 0D (Red)    : max(R - max(G, B), 0)
+      - 1D (Green)  : max(G - max(R, B), 0)
+      - 2D (Blue)   : max(B - max(R, G), 0)
+      - 3D (Yellow) : max(min(R, G) - B, 0)
     """
     rgb = np.clip(np.asarray(rgb_01, dtype=np.float32), 0.0, 1.0)
     if rgb.ndim != 3 or rgb.shape[2] != 3:
         raise ValueError(f"Expected (H, W, 3) RGB image, got {rgb.shape}")
     r, g, b = rgb[:, :, 0], rgb[:, :, 1], rgb[:, :, 2]
-    w = np.minimum(np.minimum(r, g), b)
-    rp, gp, bp = r - w, g - w, b - w
-    s_3d = np.minimum(rp, gp)
-    s_0d = rp - s_3d
-    s_1d = gp - s_3d
-    s_2d = bp
+    s_0d = np.maximum(r - np.maximum(g, b), 0.0)
+    s_1d = np.maximum(g - np.maximum(r, b), 0.0)
+    s_2d = np.maximum(b - np.maximum(r, g), 0.0)
+    s_3d = np.maximum(np.minimum(r, g) - b, 0.0)
     return np.stack([s_0d, s_1d, s_2d, s_3d], axis=-1)
 
 
@@ -488,24 +490,25 @@ def _periodic_binary_closing(mask: np.ndarray, pad: int = 4) -> np.ndarray:
 
 def rgb_01_to_rve_4ch(
     rgb_01: np.ndarray,
-    channel_thresholds: Tuple[float, float, float, float] = (0.35, 0.25, 0.25, 0.35),
-    min_thresholds: Tuple[float, float, float, float] = (0.12, 0.08, 0.08, 0.14),
-    presence_peak_min: Tuple[float, float, float, float] = (0.18, 0.14, 0.14, 0.20),
+    channel_thresholds: Tuple[float, float, float, float] = (0.30, 0.22, 0.20, 0.28),
+    min_thresholds: Tuple[float, float, float, float] = (0.07, 0.05, 0.04, 0.06),
+    presence_peak_min: Tuple[float, float, float, float] = (0.12, 0.09, 0.07, 0.09),
     preserve_percolation: bool = True,
     target_phi: Optional[Sequence[float]] = None,
 ) -> np.ndarray:
     """Convert a [0, 1] RGB image (H, W, 3) to a mutually exclusive (H, W, 4) uint8 RVE.
 
     - On crisp Phase 1 RGB PNGs, performs exact lossless inversion matching ASSUMPTIONS.md.
-    - On soft VQ-VAE / inverse-diffusion decoded RGBs, replaces hard 0.50 Euclidean snapping
-      with channel-calibrated, mass-conserving quantile thresholding + local 1-px periodic
-      filament healing for thin 1D CNTs (ch 1) and 2D graphene sheets (ch 2), preventing
-      phi_2d collapse and preserving connected load-bearing networks for LAMMPS.
+    - On soft VQ-VAE / inverse-diffusion decoded RGBs, uses channel-excess decomposition,
+      peak-attenuation-compensated mass-conserving quantile thresholding, 1-px periodic
+      filament healing for thin 1D CNTs (ch 1) & 2D graphene sheets (ch 2), and
+      threshold-normalized confidence tie-breaking so softly decoded 2D and 3D phases
+      are accurately recovered without being suppressed by Void or 0D halos.
     """
     scores = decompose_rgb_to_soft_phases(rgb_01)  # (H, W, 4)
     h, w, _ = scores.shape
     max_s = scores.max(axis=-1)
-    is_soft = float(np.mean((max_s > 0.05) & (max_s < 0.95))) > 0.005
+    is_soft = float(np.mean((max_s > 0.04) & (max_s < 0.96))) > 0.005
 
     if not is_soft:
         best_ch = np.argmax(scores, axis=-1)
@@ -515,10 +518,13 @@ def rgb_01_to_rve_4ch(
         return rve
 
     cand_masks = np.zeros((h, w, 4), dtype=bool)
+    eff_thresholds = np.ones(4, dtype=np.float32)
+    peak_floors = (0.45, 0.55, 0.35, 0.45)
+
     for ch in range(4):
         sc = scores[:, :, ch]
         soft_mass = float(sc.mean())
-        if soft_mass < 0.0015:
+        if soft_mass < 0.0010:
             continue
         p995 = float(np.quantile(sc, 0.995))
         if p995 < float(presence_peak_min[ch]):
@@ -527,9 +533,10 @@ def rgb_01_to_rve_4ch(
         if target_phi is not None:
             desired_phi = float(np.clip(target_phi[ch], 0.0, 0.65))
         else:
-            # Peak-attenuation compensation preserves thin 1D/2D filament width under VQ-VAE blur
-            atten_comp = 1.0 / max(min(p995, 1.0), 0.55) if ch in (1, 2) else 1.0
-            desired_phi = min(soft_mass * atten_comp, 0.60)
+            # Peak-attenuation compensation: under decoder smoothing + attenuation,
+            # soft_mass ~= phi * eff_peak; dividing by clamped p995 recovers true volume fraction.
+            eff_peak = max(min(p995, 1.0), peak_floors[ch])
+            desired_phi = min(soft_mass / eff_peak, 0.60)
 
         t_base = float(channel_thresholds[ch])
         t_min = float(min_thresholds[ch])
@@ -538,23 +545,102 @@ def rgb_01_to_rve_4ch(
             t_eff = float(np.clip(q_thresh, t_min, 0.65))
         else:
             t_eff = t_base
+        eff_thresholds[ch] = max(t_eff, 1e-4)
 
         m = sc >= t_eff
         if preserve_percolation and ch in (1, 2) and np.any(m):
-            # Heal 1-px VQ-VAE breaks along thin 1D/2D filaments only where soft support >= 70% t_eff
+            # Heal 1-px VQ-VAE breaks along thin 1D/2D filaments where soft support >= 65% t_eff
             closed = _periodic_binary_closing(m)
-            m = m | (closed & (sc >= 0.70 * t_eff))
+            m = m | (closed & (sc >= 0.65 * t_eff))
         cand_masks[:, :, ch] = m
 
-    # Enforce strict mutual exclusivity via highest soft score among active channels
-    masked_scores = np.where(cand_masks, scores + 1e-6, -1.0)
-    best_ch = np.argmax(masked_scores, axis=-1)
+    # Threshold-normalized confidence tie-breaking prevents faint 0D halos from stealing thin 2D/1D pixels
+    rel_conf = scores / eff_thresholds[None, None, :]
+    masked_conf = np.where(cand_masks, rel_conf + 1e-6, -1.0)
+    best_ch = np.argmax(masked_conf, axis=-1)
     has_any = np.any(cand_masks, axis=-1)
 
     rve = np.zeros((h, w, 4), dtype=np.uint8)
     for ch in range(4):
         rve[has_any & (best_ch == ch), ch] = 255
     return rve
+
+
+@torch.no_grad()
+def verify_vqvae_decoding_calibration(
+    vqvae: VQVAEModel,
+    z_quant_all: torch.Tensor,
+    df: pd.DataFrame,
+    test_idx: Sequence[int],
+    device: torch.device,
+    n_samples: int = 10,
+    use_amp: bool = True,
+) -> pd.DataFrame:
+    """Decode `n_samples` diverse held-out test RVEs from cached `z_quant` and verify phi_0d..phi_3d recovery."""
+    vqvae.eval()
+    amp_enabled, amp_dtype, _ = get_amp_config(device, use_amp=use_amp)
+
+    # Prefer diverse regimes covering pure_2d, pure_3d, binary_0d_2d, quaternary_0d_1d_2d_3d, etc.
+    preferred_regimes = [
+        "pure_2d",
+        "pure_3d",
+        "binary_0d_2d",
+        "binary_1d_2d",
+        "binary_2d_3d",
+        "ternary_0d_1d_2d",
+        "ternary_0d_2d_3d",
+        "quaternary_0d_1d_2d_3d",
+        "pure_0d",
+        "pure_1d",
+    ]
+    chosen: List[int] = []
+    used: set[int] = set()
+    if "regime" in df.columns:
+        for reg in preferred_regimes:
+            for idx in test_idx:
+                if idx not in used and str(df.iloc[idx]["regime"]) == reg:
+                    chosen.append(int(idx))
+                    used.add(int(idx))
+                    break
+            if len(chosen) >= n_samples:
+                break
+    for idx in test_idx:
+        if len(chosen) >= n_samples:
+            break
+        if int(idx) not in used:
+            chosen.append(int(idx))
+            used.add(int(idx))
+
+    rows: List[Dict[str, Any]] = []
+    for start in range(0, len(chosen), 2):
+        batch_ids = chosen[start : start + 2]
+        z_b = z_quant_all[batch_ids].to(device)
+        with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp_enabled):
+            x_hat = vqvae.decode(z_b)
+        imgs_01 = unscale_image(x_hat.float()).permute(0, 2, 3, 1).cpu().numpy()
+
+        for k, idx in enumerate(batch_ids):
+            rve_dec = rgb_01_to_rve_4ch(imgs_01[k])
+            phi_dec = phase_fractions_from_rve(rve_dec)
+            row = df.iloc[idx]
+            gt = np.array([float(row["phi_0d"]), float(row["phi_1d"]), float(row["phi_2d"]), float(row["phi_3d"])])
+            rows.append(
+                {
+                    "sample_id": int(row["sample_id"]),
+                    "regime": str(row["regime"]) if "regime" in df.columns else "unknown",
+                    "gt_0d": round(gt[0], 4),
+                    "dec_0d": round(float(phi_dec[0]), 4),
+                    "gt_1d": round(gt[1], 4),
+                    "dec_1d": round(float(phi_dec[1]), 4),
+                    "gt_2d": round(gt[2], 4),
+                    "dec_2d": round(float(phi_dec[2]), 4),
+                    "gt_3d": round(gt[3], 4),
+                    "dec_3d": round(float(phi_dec[3]), 4),
+                    "mae_2d": round(abs(gt[2] - float(phi_dec[2])), 4),
+                    "mae_3d": round(abs(gt[3] - float(phi_dec[3])), 4),
+                }
+            )
+    return pd.DataFrame(rows)
 
 
 def build_forward_cond_tensor(

@@ -299,6 +299,7 @@ def train_inverse_diffusion(
     cond_scale: float = 1.5,
     n_targets: int = 4,
     n_candidates: int = 4,
+    candidate_pool_size: int = 24,
     prepare_lammps: bool = True,
     lammps_stride: int = rve_lmp.DEFAULT_STRIDE,
     seed: int = 42,
@@ -306,7 +307,7 @@ def train_inverse_diffusion(
     resume: bool = True,
     device: Optional[torch.device] = None,
 ) -> Dict[str, Any]:
-    """Train Phase 3B inverse diffusion designer and export de novo LAMMPS-ready candidates."""
+    """Train Phase 3B inverse diffusion designer and export surrogate-selected LAMMPS-ready candidates."""
     du.seed_everything(seed)
     device = device or du.get_device()
     amp_enabled, amp_dtype, use_scaler = du.get_amp_config(device, use_amp=use_amp)
@@ -421,7 +422,7 @@ def train_inverse_diffusion(
         f"[Phase 3B Inverse Diffusion] device={device}, amp={amp_enabled} ({amp_dtype}), "
         f"latent=({z_ch}, {z_h}, {z_w}) -> seq=({z_ch}, {z_seq_len}), "
         f"train={len(train_idx)}, val={len(val_idx)}, test={len(test_idx)}, "
-        f"z_scale={latent_scaler.scale:.4f}, cond_scale={cond_scale}"
+        f"z_scale={latent_scaler.scale:.4f}, cond_scale={cond_scale}, pool_size={max(candidate_pool_size, n_candidates)}"
     )
 
     for epoch in range(start_epoch, epochs):
@@ -525,7 +526,7 @@ def train_inverse_diffusion(
                 f"val_loss={val_loss:.6f} | {elapsed:.1f}s{tag}"
             )
 
-    # 3. Generate Multi-Candidate De Novo 0D-3D Microstructures for Unseen + Pareto Targets
+    # 3. Surrogate-Guided Oversampling & Top-K Selection for Unseen + Pareto Targets
     best_ckpt = torch.load(best_ckpt_path, map_location=device, weights_only=False)
     eval_model, _ = du.build_inverse_diffusion(
         device=device,
@@ -559,67 +560,158 @@ def train_inverse_diffusion(
     if prepare_lammps:
         cand_lmp_dir.mkdir(parents=True, exist_ok=True)
 
+    n_pool = max(int(candidate_pool_size), int(n_candidates))
+    # Multi-scale CFG ladder pushes high-stiffness targets out of low-stiffness dominant modes
+    cfg_ladder = [
+        round(max(1.0, cond_scale * 0.8), 2),
+        round(cond_scale, 2),
+        round(cond_scale * 1.6, 2),
+        round(cond_scale * 2.5, 2),
+    ]
+
     manifest_rows: List[Dict[str, Any]] = []
     candidates_by_target: Dict[str, List[Dict[str, Any]]] = {}
 
     with torch.no_grad():
         for tgt in targets:
             tname = tgt["target_name"]
-            c_norm = torch.from_numpy(stress_scaler.transform(tgt["curve_mpa"][None, :])).repeat(n_candidates, 1).to(device)
-            z_gen_norm = eval_model.sample(c_norm, stop_at_unet_number=1, cond_scale=cond_scale)  # (K, C, H*W)
-            z_gen = latent_scaler.inverse_transform(z_gen_norm).reshape(n_candidates, z_ch, z_h, z_w)
+            c_one = torch.from_numpy(stress_scaler.transform(tgt["curve_mpa"][None, :])).to(device)
 
-            # Snap to VQ-VAE discrete codebook and decode to 512x512 RGB in VRAM-safe micro-batches of 2
+            # 3A. Sample oversampled pool of n_pool latent candidates across CFG ladder & ODE/churn diversity
+            z_gen_chunks: List[torch.Tensor] = []
+            pool_cfg_scales: List[float] = []
+            base_per_tier = n_pool // len(cfg_ladder)
+            rem = n_pool - base_per_tier * len(cfg_ladder)
+            orig_hp_inv = eval_model.imagen.hparams[0]
+
+            try:
+                for tier_i, cs in enumerate(cfg_ladder):
+                    tier_n = base_per_tier + (1 if tier_i < rem else 0)
+                    if tier_n <= 0:
+                        continue
+                    # Alternate clean deterministic ODE (S_churn=0) and mild stochastic churn for diversity
+                    eval_model.imagen.hparams[0] = orig_hp_inv._replace(
+                        S_churn=0.0 if (tier_i % 2 == 0) else 20.0
+                    )
+                    for b_start in range(0, tier_n, 6):
+                        b_cnt = min(6, tier_n - b_start)
+                        c_b = c_one.repeat(b_cnt, 1)
+                        z_b_norm = eval_model.sample(c_b, stop_at_unet_number=1, cond_scale=cs)
+                        z_gen_chunks.append(z_b_norm)
+                        pool_cfg_scales.extend([cs] * b_cnt)
+            finally:
+                eval_model.imagen.hparams[0] = orig_hp_inv
+
+            z_gen_norm = torch.cat(z_gen_chunks, dim=0)  # (n_pool, C, H*W)
+            z_gen = latent_scaler.inverse_transform(z_gen_norm).reshape(n_pool, z_ch, z_h, z_w)
+
+            # 3B. Snap to VQ-VAE codebook & decode in VRAM-safe micro-batches of 2
             imgs_chunks: List[torch.Tensor] = []
             z_snap_chunks: List[torch.Tensor] = []
-            for d_start in range(0, n_candidates, 2):
-                d_end = min(d_start + 2, n_candidates)
+            for d_start in range(0, n_pool, 2):
+                d_end = min(d_start + 2, n_pool)
                 with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp_enabled):
                     im_c, zs_c = vqvae_dec.decode_snapped(z_gen[d_start:d_end])
-                imgs_chunks.append(im_c.float())
-                z_snap_chunks.append(zs_c.float())
+                imgs_chunks.append(im_c.float().cpu())
+                z_snap_chunks.append(zs_c.float().cpu())
             imgs_hat = torch.cat(imgs_chunks, dim=0)
             z_snapped = torch.cat(z_snap_chunks, dim=0)
-            imgs_01 = du.unscale_image(imgs_hat).permute(0, 2, 3, 1).cpu().numpy()
+            imgs_01 = du.unscale_image(imgs_hat).permute(0, 2, 3, 1).numpy()
 
-            # Convert decoded RGBs to 4-ch RVEs via channel-calibrated percolation-preserving decoder
-            decoded_rves = [du.rgb_01_to_rve_4ch(imgs_01[k]) for k in range(n_candidates)]
+            # 3C. Channel-calibrated percolation-preserving decoding across all n_pool candidates
+            decoded_rves = [du.rgb_01_to_rve_4ch(imgs_01[k]) for k in range(n_pool)]
             decoded_rgbs = [du.rve_4ch_to_rgb_uint8(arr) for arr in decoded_rves]
             decoded_phis = [du.phase_fractions_from_rve(arr) for arr in decoded_rves]
 
-            # Optional fast surrogate screening via Phase 3A forward diffusion (DDIM ODE 5-sample mean)
+            # Raw RGB & soft phase excess diagnostic across the pool
+            soft_p995_pool = np.array(
+                [np.quantile(du.decompose_rgb_to_soft_phases(imgs_01[k]).reshape(-1, 4), 0.995, axis=0) for k in range(n_pool)]
+            )
+            phi_pool_arr = np.asarray(decoded_phis, dtype=np.float64)
+
+            # 3D. Score ALL n_pool candidates with upgraded Phase 3A DDIM ODE surrogate
             surrogate_curves = None
+            pool_surr_e = np.full(n_pool, np.nan, dtype=np.float64)
+            pool_surr_u = np.full(n_pool, np.nan, dtype=np.float64)
+            pool_surr_r2 = np.full(n_pool, np.nan, dtype=np.float64)
+            pool_scores = np.zeros(n_pool, dtype=np.float64)
+
             if fwd_surrogate is not None:
                 fwd_model, fwd_s_scaler, fwd_z_scaler, fwd_use_joint = fwd_surrogate
-                z_snap_flat = z_snapped.reshape(n_candidates, z_ch, z_seq_len)
+                z_snap_flat = z_snapped.reshape(n_pool, z_ch, z_seq_len)
                 z_snap_norm = fwd_z_scaler.transform(z_snap_flat)
                 if fwd_use_joint:
-                    phi_t = torch.from_numpy(np.asarray(decoded_phis, dtype=np.float32)).to(device)
-                    fwd_cond = du.build_forward_cond_tensor(z_snap_norm, phi_t)
+                    phi_t = torch.from_numpy(phi_pool_arr.astype(np.float32))
+                    fwd_cond_all = du.build_forward_cond_tensor(z_snap_norm, phi_t)
                 else:
-                    fwd_cond = z_snap_norm
+                    fwd_cond_all = z_snap_norm
+
                 orig_hp_f = fwd_model.imagen.hparams[0]
                 fwd_model.imagen.hparams[0] = orig_hp_f._replace(S_churn=0.0)
                 try:
                     draws_f = []
                     for _ in range(5):
-                        out_fwd_norm = fwd_model.sample(fwd_cond, stop_at_unet_number=1, cond_scale=1.0)
-                        draws_f.append(
-                            fwd_s_scaler.inverse_transform(
-                                out_fwd_norm.squeeze(1).detach().cpu().float().numpy()
+                        batch_out = []
+                        for f_start in range(0, n_pool, 12):
+                            f_end = min(f_start + 12, n_pool)
+                            out_fwd_norm = fwd_model.sample(
+                                fwd_cond_all[f_start:f_end].to(device),
+                                stop_at_unet_number=1,
+                                cond_scale=1.0,
                             )
-                        )
+                            batch_out.append(
+                                fwd_s_scaler.inverse_transform(
+                                    out_fwd_norm.squeeze(1).detach().cpu().float().numpy()
+                                )
+                            )
+                        draws_f.append(np.concatenate(batch_out, axis=0))
                     surrogate_curves = np.mean(np.stack(draws_f, axis=0), axis=0)
                 finally:
                     fwd_model.imagen.hparams[0] = orig_hp_f
 
+                e_tgt = max(float(tgt["E_target_MPa"]), 0.0)
+                u_tgt = max(float(tgt["U_target_MJ_m3"]), 0.0)
+                for k in range(n_pool):
+                    sm = du.compute_mechanical_metrics(du.STRAIN_GRID, surrogate_curves[k])
+                    se = max(float(sm["youngs_modulus"]), 0.0)
+                    su = max(float(sm["toughness"]), 0.0)
+                    sr2 = float(du.safe_r2(tgt["curve_mpa"], surrogate_curves[k]))
+                    pool_surr_e[k] = se
+                    pool_surr_u[k] = su
+                    pool_surr_r2[k] = sr2
+
+                    err_log_e = abs(np.log((se + 10.0) / (e_tgt + 10.0)))
+                    err_log_u = abs(np.log((su + 10.0) / (u_tgt + 10.0)))
+                    r2_pen = 0.25 * (1.0 - float(np.clip(sr2, -1.0, 1.0))) if np.isfinite(sr2) else 0.5
+                    empty_pen = 10.0 if float(phi_pool_arr[k].sum()) < 0.02 else 0.0
+                    pool_scores[k] = err_log_e + err_log_u + r2_pen + empty_pen
+                selected_indices = np.argsort(pool_scores)[:n_candidates].tolist()
+            else:
+                # Fallback if no Phase 3A surrogate exists: prefer non-empty diverse candidates
+                non_empty = [k for k in range(n_pool) if float(phi_pool_arr[k].sum()) >= 0.02]
+                selected_indices = (non_empty + list(range(n_pool)))[:n_candidates]
+
+            print(
+                f"[Target {tname}] E_tgt={tgt['E_target_MPa']:.1f} MPa, U_tgt={tgt['U_target_MJ_m3']:.1f} MJ/m^3 | "
+                f"pool={n_pool}: max_raw_excess(0D..3D)={np.round(soft_p995_pool.max(axis=0), 3).tolist()}, "
+                f"max_phi2d={phi_pool_arr[:,2].max():.4f}, max_phi3d={phi_pool_arr[:,3].max():.4f}"
+            )
+            if fwd_surrogate is not None:
+                sel_e_str = [round(float(pool_surr_e[idx]), 1) for idx in selected_indices]
+                sel_u_str = [round(float(pool_surr_u[idx]), 1) for idx in selected_indices]
+                print(
+                    f"  Pool E_surr=[{np.nanmin(pool_surr_e):.1f}..{np.nanmax(pool_surr_e):.1f}] MPa -> "
+                    f"Selected Top-{n_candidates}: E_surr={sel_e_str}, U_surr={sel_u_str}"
+                )
+
+            # 3E. Export Top-K Selected Candidates
             cand_list: List[Dict[str, Any]] = []
-            for k in range(n_candidates):
+            for rank_idx, k in enumerate(selected_indices):
                 rve_4ch = decoded_rves[k]
                 quant_rgb = decoded_rgbs[k]
                 phi = decoded_phis[k]
 
-                stem = f"{tname}_cand{k:02d}"
+                stem = f"{tname}_cand{rank_idx:02d}"
                 img_rel = f"images/{stem}.png"
                 arr_rel = f"arrays/{stem}.npy"
                 Image.fromarray(quant_rgb, mode="RGB").save(cand_root / img_rel, format="PNG")
@@ -640,22 +732,19 @@ def train_inverse_diffusion(
                     except ValueError:
                         lmp_rel = ""
 
-                surr_e = None
-                surr_u = None
-                surr_r2 = None
-                surr_curve = None
-                if surrogate_curves is not None:
-                    surr_curve = surrogate_curves[k]
-                    sm = du.compute_mechanical_metrics(du.STRAIN_GRID, surr_curve)
-                    surr_e = round(sm["youngs_modulus"], 4)
-                    surr_u = round(sm["toughness"], 4)
-                    surr_r2 = round(du.safe_r2(tgt["curve_mpa"], surr_curve), 5)
+                surr_e = round(float(pool_surr_e[k]), 4) if np.isfinite(pool_surr_e[k]) else None
+                surr_u = round(float(pool_surr_u[k]), 4) if np.isfinite(pool_surr_u[k]) else None
+                surr_r2 = round(float(pool_surr_r2[k]), 5) if np.isfinite(pool_surr_r2[k]) else None
+                surr_curve = surrogate_curves[k] if surrogate_curves is not None else None
 
                 rec = {
                     "target_name": tname,
                     "target_type": tgt["target_type"],
                     "source_sample_id": tgt["source_sample_id"],
-                    "candidate_idx": k,
+                    "candidate_idx": rank_idx,
+                    "pool_size": n_pool,
+                    "cfg_scale_used": pool_cfg_scales[k],
+                    "surrogate_selection_score": round(float(pool_scores[k]), 5) if fwd_surrogate is not None else None,
                     "microstructure": img_rel,
                     "rve_array": arr_rel,
                     "lammps_input_dir": lmp_rel,
@@ -688,6 +777,7 @@ def train_inverse_diffusion(
         "best_val_loss": round(float(best_val_loss), 6),
         "n_targets": len(targets),
         "n_candidates_per_target": n_candidates,
+        "candidate_pool_size": n_pool,
         "total_candidates_exported": len(manifest_df),
         "candidates_dir": str(cand_root),
         "manifest_csv": str(manifest_csv),
@@ -698,7 +788,7 @@ def train_inverse_diffusion(
     print("\n=== Phase 3B Inverse Diffusion Complete ===")
     print(f"  Best val loss       : {best_val_loss:.6f}")
     print(f"  Saved best model    : {best_ckpt_path}")
-    print(f"  Exported candidates : {len(manifest_df)} -> {cand_root}")
+    print(f"  Exported candidates : {len(manifest_df)} (top-{n_candidates} from pool={n_pool}/target) -> {cand_root}")
     print(f"  Saved figure        : {fig_path}")
     return summary
 
@@ -718,6 +808,7 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--cond-scale", type=float, default=1.5)
     parser.add_argument("--n-targets", type=int, default=4)
     parser.add_argument("--n-candidates", type=int, default=4)
+    parser.add_argument("--candidate-pool-size", type=int, default=24)
     parser.add_argument("--no-prepare-lammps", action="store_true")
     parser.add_argument("--lammps-stride", type=int, default=rve_lmp.DEFAULT_STRIDE)
     parser.add_argument("--seed", type=int, default=42)
@@ -742,6 +833,7 @@ def main() -> None:
         cond_scale=args.cond_scale,
         n_targets=args.n_targets,
         n_candidates=args.n_candidates,
+        candidate_pool_size=args.candidate_pool_size,
         prepare_lammps=not args.no_prepare_lammps,
         lammps_stride=args.lammps_stride,
         seed=args.seed,
